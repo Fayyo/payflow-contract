@@ -4353,3 +4353,141 @@ fn charges_are_not_withdrawals_and_need_no_cosigner() {
     assert_eq!(h.token_client.balance(&merchant), 4_000);
 }
 
+// ---------------------------------------------------------------------------
+// Concurrent deposits from different accounts in one ledger (#451)
+// ---------------------------------------------------------------------------
+
+/// Run five accounts' deposits, all inside one ledger, in `order`, checking
+/// after every call that only the depositor's entries moved. Returns each
+/// account's final (`balance`, `reserved_total`, `unreserved_balance`).
+fn deposit_five_in_one_ledger(order: [usize; 5]) -> std::vec::Vec<(i128, i128, i128)> {
+    let h = setup();
+    h.env.ledger().set_sequence_number(4_242);
+    h.env.ledger().set_timestamp(1_700_000_000);
+
+    // Two tokens, so per-token accounting is exercised as well as per-account.
+    let second = h
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&h.env))
+        .address();
+    let second_admin = StellarAssetClient::new(&h.env, &second);
+    let second_client = TokenClient::new(&h.env, &second);
+
+    let deposits: [i128; 5] = [1_000, 2_500, 7, 40_000, 123_456];
+    let users: std::vec::Vec<Address> = deposits
+        .iter()
+        .map(|amount| {
+            let user = funded_user(&h, amount * 2);
+            second_admin.mint(&user, amount);
+            user
+        })
+        .collect();
+    let mut expected = [0i128; 5];
+    let mut expected_second = [0i128; 5];
+
+    let check = |expected: &[i128; 5], expected_second: &[i128; 5]| {
+        for (i, user) in users.iter().enumerate() {
+            assert_eq!(h.vault.balance(user, &h.token), expected[i], "account {i}");
+            assert_eq!(
+                h.vault.balance(user, &second),
+                expected_second[i],
+                "account {i}"
+            );
+        }
+        // The vault's custody always equals the sum of what it owes.
+        assert_eq!(
+            h.token_client.balance(&h.vault_id),
+            expected.iter().sum::<i128>()
+        );
+        assert_eq!(
+            second_client.balance(&h.vault_id),
+            expected_second.iter().sum::<i128>()
+        );
+    };
+
+    // Round 1: every account deposits once into the first token.
+    for &i in &order {
+        h.vault.deposit(&users[i], &h.token, &deposits[i]);
+        expected[i] += deposits[i];
+        check(&expected, &expected_second);
+    }
+    // Round 2: they all top up again and fund the second token, interleaved.
+    for &i in order.iter().rev() {
+        h.vault.deposit(&users[i], &second, &deposits[i]);
+        expected_second[i] += deposits[i];
+        check(&expected, &expected_second);
+        h.vault.deposit(&users[i], &h.token, &deposits[i]);
+        expected[i] += deposits[i];
+        check(&expected, &expected_second);
+    }
+
+    // Each account earmarks part of its balance. Reserves are per account,
+    // so one account's reserve never shows up in another's accounting.
+    for &i in &order {
+        h.vault
+            .set_reserve(&users[i], &h.token, &(i as u64 + 1), &deposits[i]);
+        for (j, user) in users.iter().enumerate() {
+            let reserved =
+                if order.iter().position(|&k| k == j) <= order.iter().position(|&k| k == i) {
+                    deposits[j]
+                } else {
+                    0
+                };
+            assert_eq!(h.vault.reserved_total(user, &h.token), reserved);
+            assert_eq!(h.vault.reserved(user, &h.token, &(j as u64 + 1)), reserved);
+            assert_eq!(h.vault.reserved_total(user, &second), 0);
+        }
+    }
+
+    // All of this happened in one ledger; nothing advanced it.
+    assert_eq!(h.env.ledger().sequence(), 4_242);
+    assert_eq!(h.env.ledger().timestamp(), 1_700_000_000);
+    check(&expected, &expected_second);
+
+    // Each account can still withdraw exactly its own unreserved funds, and
+    // not one unit more: nobody's deposit leaked into anybody else's balance.
+    for (i, user) in users.iter().enumerate() {
+        let unreserved = h.vault.unreserved_balance(user, &h.token);
+        assert_eq!(unreserved, deposits[i]);
+        assert_eq!(
+            h.vault.try_withdraw(user, &h.token, &(unreserved + 1)),
+            Err(Ok(Error::InsufficientBalance))
+        );
+    }
+
+    users
+        .iter()
+        .map(|user| {
+            (
+                h.vault.balance(user, &h.token),
+                h.vault.reserved_total(user, &h.token),
+                h.vault.unreserved_balance(user, &h.token),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn five_concurrent_deposits_in_one_ledger_keep_every_balance_exact() {
+    let finals = deposit_five_in_one_ledger([0, 1, 2, 3, 4]);
+    let deposits: [i128; 5] = [1_000, 2_500, 7, 40_000, 123_456];
+    for (i, (balance, reserved, unreserved)) in finals.into_iter().enumerate() {
+        assert_eq!(balance, 2 * deposits[i]);
+        assert_eq!(reserved, deposits[i]);
+        assert_eq!(unreserved, deposits[i]);
+    }
+}
+
+#[test]
+fn concurrent_deposit_results_do_not_depend_on_ordering_within_the_ledger() {
+    // Validators may order the same ledger's transactions differently; the
+    // end state must be identical however the five deposits are sequenced.
+    let forward = deposit_five_in_one_ledger([0, 1, 2, 3, 4]);
+    for order in [[4, 3, 2, 1, 0], [2, 0, 4, 1, 3], [1, 4, 0, 3, 2]] {
+        assert_eq!(
+            deposit_five_in_one_ledger(order),
+            forward,
+            "order {order:?}"
+        );
+    }
+}
