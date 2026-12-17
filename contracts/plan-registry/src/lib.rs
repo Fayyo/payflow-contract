@@ -73,9 +73,8 @@ pub use events::{
     PlanMinimumCommitmentSet, PlanOwnershipProposed, PlanRenamed, PlanStatusChanged,
     PlanSuccessorSet, PlanTransferred, PlansCreated, ProfileUpdated,
 };
-pub use types::{DataKey, Plan, PlanChargeTerms, PlanListing, PlanParams, Profile, UpgradeRecord};
 pub use payflow_shared::ContractHealth;
-pub use types::{DataKey, Plan, PlanListing, PlanParams, Profile, UpgradeRecord};
+pub use types::{DataKey, Plan, PlanChargeTerms, PlanListing, PlanParams, Profile, UpgradeRecord};
 
 use payflow_shared::{MAX_KEEPER_BPS, MAX_REFERRAL_BPS};
 use soroban_sdk::{
@@ -125,22 +124,14 @@ pub const MIN_CHARGE_AMOUNT: i128 = payflow_shared::MIN_CHARGE_AMOUNT;
 #[allow(missing_docs)]
 mod contract {
     use super::{
-        contract, contractimpl, Address, BytesN, ContractExecutable, ContractUpgraded, DataKey,
-        Env, Error, Plan, PlanChargeTerms, PlanChargesPausedChanged, PlanCreated,
-        PlanGracePeriodSet, PlanListing, PlanOwnershipProposed, PlanParams, PlanRenamed,
-        PlanStatusChanged, PlanSuccessorSet, PlanTransferred, PlansCreated, Profile,
-        ProfileUpdated, String, Symbol, UpgradeRecord, Vec, INSTANCE_BUMP, INSTANCE_THRESHOLD,
-        MAX_BATCH_PLANS, MAX_DESCRIPTION_LEN, MAX_KEEPER_BPS, MAX_NAME_LEN, MAX_PAGE,
-        MAX_REFERRAL_BPS, MAX_TERMS_LEN, MAX_URL_LEN, MIN_CHARGE_AMOUNT, MIN_PERIOD, PERSIST_BUMP,
-        PERSIST_THRESHOLD,
         contract, contractimpl, Address, BytesN, ContractExecutable, ContractHealth,
-        ContractUpgraded, DataKey, Env, Error, Plan, PlanChargesPausedChanged, PlanCreated,
-        PlanGracePeriodSet, PlanListing, PlanMinimumCommitmentSet, PlanOwnershipProposed,
-        PlanParams, PlanRenamed, PlanStatusChanged, PlanSuccessorSet, PlanTransferred,
-        PlansCreated, Profile, ProfileUpdated, String, Symbol, UpgradeRecord, Vec, INSTANCE_BUMP,
-        INSTANCE_THRESHOLD, MAX_BATCH_PLANS, MAX_DESCRIPTION_LEN, MAX_KEEPER_BPS, MAX_NAME_LEN,
-        MAX_PAGE, MAX_REFERRAL_BPS, MAX_TERMS_LEN, MAX_URL_LEN, MIN_CHARGE_AMOUNT, MIN_PERIOD,
-        PERSIST_BUMP, PERSIST_THRESHOLD,
+        ContractUpgraded, DataKey, Env, Error, Plan, PlanChargeTerms, PlanChargesPausedChanged,
+        PlanCreated, PlanGracePeriodSet, PlanListing, PlanMinimumCommitmentSet,
+        PlanOwnershipProposed, PlanParams, PlanRenamed, PlanStatusChanged, PlanSuccessorSet,
+        PlanTransferred, PlansCreated, Profile, ProfileUpdated, String, Symbol, UpgradeRecord, Vec,
+        INSTANCE_BUMP, INSTANCE_THRESHOLD, MAX_BATCH_PLANS, MAX_DESCRIPTION_LEN, MAX_KEEPER_BPS,
+        MAX_NAME_LEN, MAX_PAGE, MAX_REFERRAL_BPS, MAX_TERMS_LEN, MAX_URL_LEN, MIN_CHARGE_AMOUNT,
+        MIN_PERIOD, PERSIST_BUMP, PERSIST_THRESHOLD,
     };
     use payflow_common::{load_instance_or_err, load_or_err};
 
@@ -241,10 +232,9 @@ mod contract {
         /// [`Error::InvalidToken`] if `token` is this contract's or the
         /// configured subscription contract's address,
         /// [`Error::UriTooLong`] if `terms_uri` exceeds [`MAX_TERMS_LEN`],
+        /// [`Error::InvalidAddress`] if any accepted token is the zero address,
         /// [`Error::NotInitialized`] if the contract or subscription address
-        /// has not been initialized, or [`Error::PlanIdOverflow`] if the next
-        /// plan ID would exceed `u64`.
-        /// [`Error::NotInitialized`] if the contract has not been initialized, or
+        /// has not been initialized,
         /// [`Error::InvalidAcceptedTokens`] if `accepted_tokens` is empty or
         /// contains duplicates, [`Error::PlanIdOverflow`] if the next plan ID
         /// would exceed `u64`.
@@ -267,9 +257,6 @@ mod contract {
             retry_window_ledgers: Option<u32>,
         ) -> Result<u64, Error> {
             merchant.require_auth();
-            if !payflow_common::is_valid_token_address(&env, &token) {
-                return Err(Error::InvalidAddress);
-            }
 
             let params = PlanParams {
                 accepted_tokens,
@@ -599,7 +586,7 @@ mod contract {
             let plan = Self::read_plan(&env, plan_id).ok_or(Error::PlanNotFound)?;
             Ok(PlanChargeTerms {
                 merchant: plan.merchant,
-                token: plan.token,
+                token: plan.accepted_tokens.get_unchecked(0),
                 period: plan.period,
                 charges_paused: env
                     .storage()
@@ -1223,8 +1210,13 @@ mod contract {
             params: &PlanParams,
             subscription: &Address,
         ) -> Result<(), Error> {
-            if params.token == env.current_contract_address() || &params.token == subscription {
-                return Err(Error::InvalidToken);
+            for token in params.accepted_tokens.iter() {
+                if token == env.current_contract_address() || &token == subscription {
+                    return Err(Error::InvalidToken);
+                }
+                if !payflow_common::is_valid_token_address(env, &token) {
+                    return Err(Error::InvalidAddress);
+                }
             }
             if params.amount <= 0 {
                 return Err(Error::InvalidAmount);

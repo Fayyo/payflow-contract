@@ -138,7 +138,7 @@ pub enum Error {
     /// (#343). The charge may still succeed, so no failure is recorded until
     /// the window closes.
     RetryWindowActive = 2048,
-    /// A `discount_bps` of 10_000 or greater would make the charge amount zero
+    /// A `discount_bps` of `10_000` or greater would make the charge amount zero
     /// or negative, which is not a valid price (#37).
     InvalidDiscount = 2049,
     /// A mandate has entered the `PastDue` lifecycle state: it has missed a
@@ -157,19 +157,19 @@ pub enum Error {
     /// this mandate, which is not allowed (#35).
     UsageAlreadyReported = 2054,
     /// No subscriber-authorized one-off charge is pending.
-    ExtraChargeNotAuthorized = 2041,
+    ExtraChargeNotAuthorized = 2055,
     /// A one-off charge exceeds the subscriber-authorized cap.
-    ExtraChargeExceedsCap = 2042,
+    ExtraChargeExceedsCap = 2056,
     /// The mandate's one-time extra-charge authorization has already been used.
-    ExtraChargeAlreadyUsed = 2043,
+    ExtraChargeAlreadyUsed = 2057,
     /// Cancellation, an upgrade, or a mandate cap would prevent the mandate
     /// from completing its frozen minimum number of billing periods.
-    MinimumCommitmentNotMet = 2040,
+    MinimumCommitmentNotMet = 2058,
     /// The subscriber's unreserved vault balance cannot cover one period's
     /// charge for a new mandate.
-    InsufficientBalance = 2041,
+    InsufficientBalance = 2059,
     /// The selected token is not accepted by the requested plan.
-    TokenNotAccepted = 2041,
+    TokenNotAccepted = 2060,
 }
 
 impl From<Error> for ErrorCode {

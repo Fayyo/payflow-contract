@@ -43,4 +43,9 @@ pub enum DataKey {
     /// Proposed successor admin awaiting their acceptance (#238). Missing
     /// means no handover is pending.
     PendingAdmin,
+    /// Subscription contract address forbidden as a plan token.
+    SubscriptionContract,
+    /// Minimum number of billing periods a subscriber must complete before
+    /// cancellation is allowed (#260). Missing means zero.
+    PlanMinimumCommitment(u64),
 }

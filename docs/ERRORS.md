@@ -8,8 +8,7 @@ This page is the integration reference for the errors returned by the contracts 
 
 The Rust enums remain the source of truth: [plan-registry errors](../contracts/plan-registry/src/error.rs), [subscription errors](../contracts/subscription/src/error.rs), and [vault errors](../contracts/vault/src/error.rs). Error variants are append-only so existing client mappings remain stable.
 
-## Plan registry (1001–1026)
-## Plan registry (1001–1025)
+## Plan registry (1001–1029)
 
 | Code | Variant | Returned when |
 | --- | --- | --- |
@@ -39,15 +38,11 @@ The Rust enums remain the source of truth: [plan-registry errors](../contracts/p
 | 1024 | `PlanIdOverflow` | The next plan ID would exceed `u64`; no plan is written. |
 | 1025 | `PendingAdminNotFound` | No admin handover is pending, or the proposal was already accepted. |
 | 1026 | `NotPendingAdmin` | The accepting address is not the one the current admin proposed. |
+| 1027 | `InvalidAddress` | A plan token address is the zero/burn account or contract address. |
+| 1028 | `InvalidToken` | The token address is the plan-registry or configured subscription contract itself. |
+| 1029 | `InvalidAcceptedTokens` | A plan has no accepted tokens or lists the same token more than once. |
 
-## Subscription (2001–2047)
-## Subscription (2001–2043)
-## Subscription (2001–2040)
-| 1025 | `InvalidToken` | The token address is the plan-registry or configured subscription contract itself. |
-
-| 1025 | `InvalidAcceptedTokens` | A plan has no accepted tokens or lists the same token more than once. |
-
-## Subscription (2001–2041)
+## Subscription (2001–2060)
 
 | Code | Variant | Returned when |
 | --- | --- | --- |
@@ -98,16 +93,21 @@ The Rust enums remain the source of truth: [plan-registry errors](../contracts/p
 | 2045 | `InvalidMandateId` | The requested mandate ID is invalid (mandate IDs start at 1). |
 | 2046 | `MandateStillActive` | An active or paused mandate cannot be deleted until it is cancelled or completed. |
 | 2047 | `InvalidAddress` | A configured address is the contract itself or invalid for the required role (for example, vault equals plan registry). |
-| 2041 | `ExtraChargeNotAuthorized` | No subscriber-authorized one-off charge is pending. |
-| 2042 | `ExtraChargeExceedsCap` | A one-off charge exceeds the subscriber-authorized cap. |
-| 2043 | `ExtraChargeAlreadyUsed` | The mandate's one-time extra-charge authorization was already consumed. |
-| 2040 | `MinimumCommitmentNotMet` | Cancellation or a mandate cap would end the mandate before its minimum committed number of billing periods. |
-| 2041 | `TokenNotAccepted` | The selected token is not on the plan's accepted-token list. |
+| 2048 | `RetryWindowActive` | `flag_failed_charge` was called inside the mandate's frozen retry window (#343); the charge may still succeed. |
+| 2049 | `InvalidDiscount` | A discount of 10,000 basis points or more would make the charge amount zero or negative (#37). |
+| 2050 | `MandatePastDue` | The mandate is in the `PastDue` state: it missed a charge and the vault balance is too low to settle it (#34). |
+| 2051 | `NotPastDue` | `mark_past_due` was called on a mandate that is not due or whose vault balance covers the charge, or `expire_past_due` ran before the grace window elapsed (#34). |
+| 2052 | `UsageNotForMerchant` | The mandate passed to `report_usage` does not belong to the calling merchant (#35). |
+| 2053 | `UsageExceedsMaxAmount` | `report_usage` was given a negative amount or one above the mandate's `max_amount` (#35). |
+| 2054 | `UsageAlreadyReported` | Usage was already reported for this mandate's current billing period (#35). |
+| 2055 | `ExtraChargeNotAuthorized` | No subscriber-authorized one-off charge is pending. |
+| 2056 | `ExtraChargeExceedsCap` | A one-off charge exceeds the subscriber-authorized cap. |
+| 2057 | `ExtraChargeAlreadyUsed` | The mandate's one-time extra-charge authorization was already consumed. |
+| 2058 | `MinimumCommitmentNotMet` | Cancellation or a mandate cap would end the mandate before its minimum committed number of billing periods. |
+| 2059 | `InsufficientBalance` | The unreserved vault balance cannot cover one period's charge for a new mandate. |
+| 2060 | `TokenNotAccepted` | The selected token is not on the plan's accepted-token list. |
 
-## Vault (3001–3022)
-| 2041 | `InsufficientBalance` | The unreserved vault balance cannot cover one period's charge for a new mandate. |
-
-## Vault (3001–3020)
+## Vault (3001–3026)
 
 | Code | Variant | Returned when |
 | --- | --- | --- |
@@ -133,8 +133,9 @@ The Rust enums remain the source of truth: [plan-registry errors](../contracts/p
 | 3020 | `PendingAdminNotFound` | No admin handover is pending, or the proposal was already accepted. |
 | 3021 | `NotPendingAdmin` | The accepting address is not the one the current admin proposed. |
 | 3022 | `InvalidAddress` | A configured address is the contract itself or invalid for the required role. |
-| 3018 | `EmptyReserveBatch` | A bulk reserve update contains no entries. |
-| 3019 | `ReserveBatchTooLarge` | A bulk reserve update exceeds the configured maximum. |
-| 3020 | `DuplicateReserve` | A bulk reserve update contains a mandate more than once. |
+| 3023 | `TooManyTokens` | `balances` was given more than 20 tokens in one call. |
+| 3024 | `EmptyReserveBatch` | A bulk reserve update contains no entries. |
+| 3025 | `ReserveBatchTooLarge` | A bulk reserve update exceeds the configured maximum. |
+| 3026 | `DuplicateReserve` | A bulk reserve update contains a mandate more than once. |
 
 When adding a new error, append it to the relevant enum and update this catalog in the same change. Clients should match on the numeric code and handle unknown future codes gracefully.

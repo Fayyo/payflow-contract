@@ -70,10 +70,10 @@ pub enum Error {
     /// A configured token address is zero/burn or otherwise invalid (#235).
     InvalidAddress = 1027,
     /// The plan token address is a reserved Payflow contract address.
-    InvalidToken = 1025,
+    InvalidToken = 1028,
     /// `create_plan` was given no accepted tokens or listed a token more than
     /// once.
-    InvalidAcceptedTokens = 1025,
+    InvalidAcceptedTokens = 1029,
 }
 
 impl From<Error> for ErrorCode {

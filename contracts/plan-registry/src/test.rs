@@ -36,7 +36,7 @@ fn create_plan_on_upgrade_target(
     let args = soroban_sdk::vec![
         env,
         merchant.into_val(env),
-        token.into_val(env),
+        soroban_sdk::vec![env, token.clone()].into_val(env),
         amount.into_val(env),
         period.into_val(env),
         String::from_str(env, name).into_val(env),
@@ -176,13 +176,13 @@ fn create_plan_assigns_sequential_ids() {
 fn create_plan_auth_args(
     env: &Env,
     merchant: &Address,
-    token: &Address,
+    accepted_tokens: &Vec<Address>,
     name: &String,
     desc: &String,
 ) -> Vec<soroban_sdk::Val> {
     let mut args = Vec::new(env);
     args.push_back(merchant.into_val(env));
-    args.push_back(token.into_val(env));
+    args.push_back(accepted_tokens.into_val(env));
     args.push_back(1_000_i128.into_val(env));
     args.push_back(604_800_u64.into_val(env));
     args.push_back(name.into_val(env));
@@ -212,7 +212,7 @@ fn create_plan_rejects_reserved_contract_addresses_as_tokens() {
     assert_eq!(
         client.try_create_plan(
             &merchant,
-            &id,
+            &soroban_sdk::vec![&env, id.clone()],
             &1_000,
             &2_592_000,
             &String::from_str(&env, "Invalid token"),
@@ -224,13 +224,14 @@ fn create_plan_rejects_reserved_contract_addresses_as_tokens() {
             &0,
             &None::<Address>,
             &0,
+            &None::<u32>,
         ),
         Err(Ok(Error::InvalidToken))
     );
     assert_eq!(
         client.try_create_plan(
             &merchant,
-            &subscription,
+            &soroban_sdk::vec![&env, subscription.clone()],
             &1_000,
             &2_592_000,
             &String::from_str(&env, "Invalid token"),
@@ -242,6 +243,7 @@ fn create_plan_rejects_reserved_contract_addresses_as_tokens() {
             &0,
             &None::<Address>,
             &0,
+            &None::<u32>,
         ),
         Err(Ok(Error::InvalidToken))
     );
@@ -266,23 +268,7 @@ fn create_plan_authorizes_exact_merchant_tree() {
         invoke: &MockAuthInvoke {
             contract: &client.address,
             fn_name: "create_plan",
-            args: create_plan_auth_args(&env, &merchant, &token, &name, &desc),
-            args: (
-                &merchant,
-                &accepted_tokens,
-                &1_000_i128,
-                &604_800_u64,
-                &name,
-                &desc,
-                &0_u32,
-                &Symbol::new(&env, ""),
-                &String::from_str(&env, ""),
-                &0_u64,
-                &0_u32,
-                &None::<Address>,
-                &0u32,
-            )
-                .into_val(&env),
+            args: create_plan_auth_args(&env, &merchant, &accepted_tokens, &name, &desc),
             sub_invokes: &[],
         },
     }]);
@@ -310,23 +296,7 @@ fn create_plan_authorizes_exact_merchant_tree() {
                 function: soroban_sdk::testutils::AuthorizedFunction::Contract((
                     client.address.clone(),
                     soroban_sdk::Symbol::new(&env, "create_plan"),
-                    create_plan_auth_args(&env, &merchant, &token, &name, &desc),
-                    (
-                        &merchant,
-                        &accepted_tokens,
-                        &1_000_i128,
-                        &604_800_u64,
-                        &name,
-                        &desc,
-                        &0_u32,
-                        &Symbol::new(&env, ""),
-                        &String::from_str(&env, ""),
-                        &0_u64,
-                        &0_u32,
-                        &None::<Address>,
-                        &0u32
-                    )
-                        .into_val(&env),
+                    create_plan_auth_args(&env, &merchant, &accepted_tokens, &name, &desc),
                 )),
                 sub_invocations: std::vec![],
             }
@@ -427,7 +397,7 @@ fn create_plan_stores_the_retry_window() {
 
     let with_window = client.create_plan(
         &merchant,
-        &token,
+        &soroban_sdk::vec![&env, token.clone()],
         &1_000,
         &604_800,
         &String::from_str(&env, "Retry Plan"),
@@ -445,7 +415,7 @@ fn create_plan_stores_the_retry_window() {
 
     let without_window = client.create_plan(
         &merchant,
-        &token,
+        &soroban_sdk::vec![&env, token.clone()],
         &1_000,
         &604_800,
         &String::from_str(&env, "No Retry Plan"),
@@ -759,7 +729,7 @@ fn plan_charge_terms_agree_with_get_plan_and_charges_paused() {
     let token = Address::generate(&env);
     let id = client.create_plan(
         &merchant,
-        &token,
+        &soroban_sdk::vec![&env, token.clone()],
         &1_000,
         &604_800,
         &String::from_str(&env, "Pro Weekly"),
@@ -779,7 +749,7 @@ fn plan_charge_terms_agree_with_get_plan_and_charges_paused() {
             client.plan_charge_terms(&id),
             PlanChargeTerms {
                 merchant: plan.merchant,
-                token: plan.token,
+                token: plan.accepted_tokens.get_unchecked(0),
                 period: plan.period,
                 charges_paused: client.plan_charges_paused(&id),
             }
@@ -2129,7 +2099,7 @@ fn set_plan_minimum_commitment_is_merchant_controlled_and_emits_an_event() {
     let token = Address::generate(&env);
     let id = client.create_plan(
         &merchant,
-        &token,
+        &soroban_sdk::vec![&env, token.clone()],
         &1_000,
         &2_592_000,
         &String::from_str(&env, "Pro Monthly"),
@@ -2141,6 +2111,7 @@ fn set_plan_minimum_commitment_is_merchant_controlled_and_emits_an_event() {
         &0u32,
         &None::<Address>,
         &0u32,
+        &None::<u32>,
     );
 
     assert_eq!(client.plan_minimum_commitment(&id), 0);
@@ -3365,10 +3336,8 @@ fn upgrade_preserves_every_stored_value() {
     let terms_uri = String::from_str(&env, "https://example.com/terms");
     let id = client.create_plan(
         &merchant,
-        &token,
-        &12_345,
         &soroban_sdk::vec![&env, token.clone()],
-        &1_000,
+        &12_345,
         &604_800,
         &name,
         &description,
@@ -3383,7 +3352,7 @@ fn upgrade_preserves_every_stored_value() {
     );
     let successor = client.create_plan(
         &merchant,
-        &token,
+        &soroban_sdk::vec![&env, token.clone()],
         &9_999,
         &2_592_000,
         &String::from_str(&env, "Basic"),
@@ -3415,7 +3384,7 @@ fn upgrade_preserves_every_stored_value() {
     assert_eq!(plan.payout, payout);
     assert_eq!(plan.name, name);
     assert_eq!(plan.description, description);
-    assert_eq!(plan.token, token);
+    assert_eq!(plan.accepted_tokens, soroban_sdk::vec![&env, token.clone()]);
     assert_eq!(plan.amount, 12_345);
     assert_eq!(plan.period, 604_800);
     assert!(plan.active);
@@ -3488,7 +3457,7 @@ fn rejected_upgrade_leaves_stored_values_intact() {
     let token = Address::generate(&env);
     let id = client.create_plan(
         &merchant,
-        &token,
+        &soroban_sdk::vec![&env, token.clone()],
         &1_000,
         &604_800,
         &String::from_str(&env, "Plan"),
@@ -4704,6 +4673,7 @@ fn plan_indexes_each_accepted_token_and_rejects_invalid_token_lists() {
         &0,
         &None::<Address>,
         &0,
+        &None::<u32>,
     );
 
     assert_eq!(
@@ -4729,6 +4699,7 @@ fn plan_indexes_each_accepted_token_and_rejects_invalid_token_lists() {
             &0,
             &None::<Address>,
             &0,
+            &None::<u32>,
         ),
         Err(Ok(Error::InvalidAcceptedTokens))
     );
@@ -4747,6 +4718,7 @@ fn plan_indexes_each_accepted_token_and_rejects_invalid_token_lists() {
             &0,
             &None::<Address>,
             &0,
+            &None::<u32>,
         ),
         Err(Ok(Error::InvalidAcceptedTokens))
     );
@@ -4958,7 +4930,7 @@ fn plan_registry_call_budgets_stay_within_committed_snapshots() {
     env.cost_estimate().budget().reset_default();
     let plan_id = client.create_plan(
         &merchant,
-        &token,
+        &soroban_sdk::vec![&env, token.clone()],
         &1_000,
         &604_800,
         &name,
@@ -5262,7 +5234,7 @@ fn create_test_plan(
 ) -> u64 {
     client.create_plan(
         merchant,
-        token,
+        &soroban_sdk::vec![env, token.clone()],
         &1_000,
         &3_600,
         &String::from_str(env, "Plan"),
@@ -5451,7 +5423,7 @@ fn merchant_plans_paginate_exactly_once_while_plans_are_created_between_pages() 
         let plan = client.get_plan(&id);
         assert_eq!(plan.id, id);
         assert_eq!(plan.merchant, merchant);
-        assert_eq!(plan.token, token);
+        assert_eq!(plan.accepted_tokens, soroban_sdk::vec![&env, token.clone()]);
     }
 }
 
@@ -5587,12 +5559,18 @@ fn token_plans_paginate_exactly_once_under_concurrent_creates() {
         assert_eq!(slot.len(), 1, "token slot {offset} is empty");
         let id = slot.get(0).unwrap();
         assert_eq!(id, expected.get(offset).unwrap());
-        assert_eq!(client.get_plan(&id).token, usdc);
+        assert_eq!(
+            client.get_plan(&id).accepted_tokens,
+            soroban_sdk::vec![&env, usdc.clone()]
+        );
     }
     let xlm_ids = soroban_sdk::vec![&env, xlm_a, xlm_b, xlm_c];
     assert_eq!(client.token_plans(&xlm, &0, &u32::MAX), xlm_ids);
     for id in xlm_ids.iter() {
-        assert_eq!(client.get_plan(&id).token, xlm);
+        assert_eq!(
+            client.get_plan(&id).accepted_tokens,
+            soroban_sdk::vec![&env, xlm.clone()]
+        );
     }
 
     // The per-merchant indexes are untouched by the other merchant's creates.
@@ -5622,7 +5600,7 @@ fn plan_listings_paginate_exactly_once_under_concurrent_creates() {
     for (expected_id, row) in (1u64..).zip(first_page.iter()) {
         assert_eq!(row.id, expected_id);
         assert_eq!(row.merchant, merchant);
-        assert_eq!(row.token, token);
+        assert_eq!(row.accepted_tokens, soroban_sdk::vec![&env, token.clone()]);
         assert_eq!(row.amount, 1_000);
         assert_eq!(row.period, 3_600);
         assert!(row.active);

@@ -253,19 +253,3 @@ fn plan_transferred_layout() {
         },
     );
 }
-
-// PlanRenamed events
-#[test]
-fn plan_renamed_layout() {
-    let env = Env::default();
-    snapshot(
-        &env,
-        "plan_renamed",
-        super::PlanRenamed::spec_xdr(),
-        &super::PlanRenamed {
-            merchant: address(&env),
-            plan_id: 7,
-            name: String::from_str(&env, "New Name"),
-        },
-    );
-}

@@ -133,8 +133,19 @@ fn mandate_updated_layout() {
                 payout: a.clone(),
                 referrer: None,
                 referral_bps: 0,
-                minimum_commitment: 3,
                 status: super::MandateStatus::Active,
+                discount_bps: 0,
+                discount_charges: 0,
+                max_amount: 0,
+                extra_charge_cap: 0,
+                extra_charge_merchant_received: 0,
+                extra_charge_used: false,
+                minimum_commitment: 3,
+                plan_snapshot: super::PlanSnapshot {
+                    name: soroban_sdk::String::from_str(&env, "Pro"),
+                    amount: 4_500,
+                    period: 86_400,
+                },
             },
         },
     );
@@ -329,6 +340,11 @@ fn mandate_deleted_layout() {
         &super::MandateDeleted {
             mandate_id: 11,
             subscriber: address(&env),
+        },
+    );
+}
+
+#[test]
 fn extra_charge_cap_changed_layout() {
     let env = Env::default();
     snapshot(
@@ -345,7 +361,6 @@ fn extra_charge_cap_changed_layout() {
 
 #[test]
 fn extra_charged_layout() {
-fn committed_revenue_changed_layout() {
     let env = Env::default();
     let a = address(&env);
     snapshot(
@@ -364,13 +379,22 @@ fn committed_revenue_changed_layout() {
             keeper: a.clone(),
             referral: 25,
             referrer: Some(a),
+        },
+    );
+}
+
+#[test]
+fn committed_revenue_changed_layout() {
+    let env = Env::default();
+    let a = address(&env);
+    snapshot(
+        &env,
         "committed_revenue_changed",
         super::CommittedRevenueChanged::spec_xdr(),
         &super::CommittedRevenueChanged {
             plan_id: 3,
             merchant: a.clone(),
             token: a,
-            old_committed: 0,
             new_committed: 4_500,
             period: 86_400,
         },

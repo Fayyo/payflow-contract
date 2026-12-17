@@ -74,7 +74,6 @@ pub use events::{
     Withdraw, WithdrawTo,
 };
 pub use payflow_shared::ContractHealth;
-pub use types::{DataKey, OperationWindow, SpendLimit, SpendWindow, UpgradeRecord};
 pub use types::{DataKey, OperationWindow, ReserveUpdate, SpendLimit, SpendWindow, UpgradeRecord};
 
 use soroban_sdk::{
@@ -125,20 +124,11 @@ pub const MAX_RESERVE_UPDATES: u32 = 50;
 #[allow(missing_docs)]
 mod contract {
     use super::{
-        contract, contractimpl, token, Address, BytesN, ContractExecutable, ContractUpgraded,
-        DataKey, Debit, Deposit, DepositCapSet, DepositFor, EmergencyWithdraw, Env, Error,
-        OperationWindow, ReserveSet, SpendLimit, SpendWindow, String, UpgradeRecord, Vec, Withdraw,
-        WithdrawTo, BPS_DENOMINATOR, DEFAULT_RESERVE_CAP_BPS, INSTANCE_BUMP, INSTANCE_THRESHOLD,
-        MAX_BALANCES_PER_CALL, MAX_VAULT_OPERATIONS_PER_WINDOW, PERSIST_BUMP, PERSIST_THRESHOLD,
-        VAULT_OPERATION_WINDOW_SECS, ZERO_ACCOUNT, ZERO_CONTRACT,
         contract, contractimpl, token, Address, BytesN, ContractExecutable, ContractHealth,
-        ContractUpgraded, DataKey, Debit, Deposit, DepositCapSet, DepositFor, Env, Error,
-        OperationWindow, ReserveSet, SpendLimit, SpendWindow, String, UpgradeRecord, Withdraw,
-        WithdrawTo, INSTANCE_BUMP, INSTANCE_THRESHOLD, MAX_VAULT_OPERATIONS_PER_WINDOW,
-        PERSIST_BUMP, PERSIST_THRESHOLD, VAULT_OPERATION_WINDOW_SECS,
-        DataKey, Debit, Deposit, DepositCapSet, DepositFor, Env, Error, OperationWindow,
-        ReserveSet, ReserveUpdate, SpendLimit, SpendWindow, String, UpgradeRecord, Vec, Withdraw,
-        WithdrawTo, INSTANCE_BUMP, INSTANCE_THRESHOLD, MAX_RESERVE_UPDATES,
+        ContractUpgraded, DataKey, Debit, Deposit, DepositCapSet, DepositFor, EmergencyWithdraw,
+        Env, Error, OperationWindow, ReserveSet, ReserveUpdate, SpendLimit, SpendWindow, String,
+        UpgradeRecord, Vec, Withdraw, WithdrawTo, BPS_DENOMINATOR, DEFAULT_RESERVE_CAP_BPS,
+        INSTANCE_BUMP, INSTANCE_THRESHOLD, MAX_BALANCES_PER_CALL, MAX_RESERVE_UPDATES,
         MAX_VAULT_OPERATIONS_PER_WINDOW, PERSIST_BUMP, PERSIST_THRESHOLD,
         VAULT_OPERATION_WINDOW_SECS, ZERO_ACCOUNT, ZERO_CONTRACT,
     };
@@ -954,6 +944,8 @@ mod contract {
                 out.push_back(Self::read_balance(&env, &user, &token));
             }
             Ok(out)
+        }
+
         /// Amount the subscriber would need to deposit for `periods` charges
         /// of `charge_amount` each under `mandate_id`.
         ///
