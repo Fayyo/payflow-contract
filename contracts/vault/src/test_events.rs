@@ -162,3 +162,31 @@ fn emergency_withdraw_layout() {
         },
     );
 }
+#[test]
+fn withdrawal_cosigner_set_layout() {
+    let env = Env::default();
+    let a = address(&env);
+    snapshot(
+        &env,
+        "withdrawal_cosigner_set",
+        super::WithdrawalCosignerSet::spec_xdr(),
+        &super::WithdrawalCosignerSet {
+            subscriber: a.clone(),
+            cosigner: Some(a),
+        },
+    );
+}
+#[test]
+fn large_withdrawal_threshold_set_layout() {
+    let env = Env::default();
+    let a = address(&env);
+    snapshot(
+        &env,
+        "large_withdrawal_threshold_set",
+        super::LargeWithdrawalThresholdSet::spec_xdr(),
+        &super::LargeWithdrawalThresholdSet {
+            admin: a,
+            threshold: 1_000,
+        },
+    );
+}

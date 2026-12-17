@@ -81,6 +81,13 @@ pub enum Error {
     ReserveBatchTooLarge = 3025,
     /// A bulk reserve update contains the same mandate more than once.
     DuplicateReserve = 3026,
+    /// The `admin` passed to an admin entry point is not the configured
+    /// admin. (3027 and 3028 are reserved for #432 and #431, which are in
+    /// review alongside this change.)
+    NotAdmin = 3029,
+    /// `remove_withdrawal_cosigner` was called for a subscriber who has no
+    /// co-signer (#433).
+    CosignerNotSet = 3030,
 }
 
 impl From<Error> for ErrorCode {

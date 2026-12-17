@@ -50,4 +50,10 @@ pub enum DataKey {
     /// List of mandate IDs with non-zero reserves for (user, token), used by
     /// `emergency_withdraw` (#341) to release every reserve in one call.
     ReservedMandates(Address, Address),
+    /// The co-signer a subscriber designated for large withdrawals (#433).
+    /// Absent means withdrawals need only the subscriber's signature.
+    WithdrawalCosigner(Address),
+    /// Withdrawals above this amount need the subscriber's co-signer as well
+    /// (#433). Instance storage; absent or 0 means no threshold.
+    LargeWithdrawalThreshold,
 }

@@ -32,6 +32,8 @@ fn every_error_code_is_in_the_vault_range() {
         (Error::EmptyReserveBatch, 24),
         (Error::ReserveBatchTooLarge, 25),
         (Error::DuplicateReserve, 26),
+        (Error::NotAdmin, 29),
+        (Error::CosignerNotSet, 30),
     ];
 
     let mut seen = std::vec::Vec::new();

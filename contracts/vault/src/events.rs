@@ -150,3 +150,27 @@ pub struct EmergencyWithdraw {
     /// Sum of released reserves across all mandates for the token.
     pub amount: i128,
 }
+
+/// Emitted when a subscriber designates, replaces or removes the co-signer
+/// whose signature their large withdrawals need (#433).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WithdrawalCosignerSet {
+    /// Subscriber whose withdrawals the co-signer guards.
+    #[topic]
+    pub subscriber: Address,
+    /// The new co-signer; `None` means the co-signer was removed.
+    pub cosigner: Option<Address>,
+}
+
+/// Emitted when the admin changes the amount above which a withdrawal needs
+/// the subscriber's co-signer (#433).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LargeWithdrawalThresholdSet {
+    /// Admin that changed the threshold.
+    #[topic]
+    pub admin: Address,
+    /// The new threshold in each token's smallest unit; 0 disables it.
+    pub threshold: i128,
+}

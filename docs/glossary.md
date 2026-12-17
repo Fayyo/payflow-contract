@@ -84,6 +84,7 @@ will meet them. They are candidates for the docs glossary.
 | **Availability cutoff** | plan-registry | `Plan.available_until` (0 = forever) | After this time the plan accepts no new subscribers. |
 | **Reserve** | vault | `set_reserve`, `reserved`, `reserved_total`, `unreserved_balance`; `DataKey::Reserved`, `DataKey::ReservedTotal` | Funds earmarked for one mandate. Only that mandate's debits can draw them, and `withdraw` cannot. |
 | **Spend limit** | vault | `set_spend_limit`, `spend_limit`; `SpendLimit`, `SpendWindow` | Subscriber's own ceiling on debits per fixed window, across all mandates in one token. |
+| **Withdrawal co-signer** | vault | `set_withdrawal_cosigner`, `remove_withdrawal_cosigner`, `withdrawal_cosigner`; `set_large_withdrawal_threshold`, `large_withdrawal_threshold` | Opt-in second signer for a subscriber's withdrawals above the admin-set threshold (#433). 0 = no threshold. |
 | **Deposit cap** | vault | `set_deposit_cap`, `deposit_cap`, `can_deposit` | Admin-set maximum balance per (user, token). 0 = unlimited. |
 | **Token allowlist** | vault | `set_allowlist_enabled`, `set_token_allowed`, `allowlist_enabled`, `token_allowed` | Off by default. When on, only listed tokens can be deposited. |
 | **Operation rate limit** | vault | `VAULT_OPERATION_WINDOW_SECS` = 60, `MAX_VAULT_OPERATIONS_PER_WINDOW` = 8 | Caps deposit and withdraw calls per (user, token) per window. |

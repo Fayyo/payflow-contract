@@ -25,6 +25,11 @@
 //! | `withdraw` | 0 | 0 | 1 (Balance) | 1 (Balance) | Extends persistent TTL; token transfer |
 //! | `withdraw_to` | 0 | 0 | 1 (Balance) | 1 (Balance) | Extends persistent TTL; token transfer |
 //! | `withdraw_all` | 0 | 0 | 1 (Balance) | 1 (Balance) | Extends persistent TTL; token transfer |
+//! | `set_withdrawal_cosigner` | 0 | 0 | 1 (WithdrawalCosigner) | 1 (WithdrawalCosigner) | Subscriber auth, plus the current co-signer's when replacing one (#433) |
+//! | `remove_withdrawal_cosigner` | 0 | 0 | 1 (WithdrawalCosigner) | 1 (removes WithdrawalCosigner) | Subscriber and co-signer auth (#433) |
+//! | `withdrawal_cosigner` | 0 | 0 | 1 (WithdrawalCosigner) | 0 | |
+//! | `set_large_withdrawal_threshold` | 1 (Admin) | 1 (LargeWithdrawalThreshold) | 0 | 0 | Admin only (#433) |
+//! | `large_withdrawal_threshold` | 1 (LargeWithdrawalThreshold) | 0 | 0 | 0 | |
 //! | `debit` | 1 (Subscription) | 0 | 2 (Balance, SpendLimit/Window) | 2 (Balance, SpendWindow) | Subscription only, extends persistent TTLs |
 //! | `debit_split` | 1 (Subscription) | 0 | 2 (Balance, SpendLimit/Window) | 2 (Balance, SpendWindow) | Subscription only, extends persistent TTLs |
 //! | `balance` | 0 | 0 | 1 (Balance) | 0 | |
@@ -70,8 +75,8 @@ mod test_events;
 
 pub use error::Error;
 pub use events::{
-    ContractUpgraded, Debit, Deposit, DepositCapSet, DepositFor, EmergencyWithdraw, ReserveSet,
-    Withdraw, WithdrawTo,
+    ContractUpgraded, Debit, Deposit, DepositCapSet, DepositFor, EmergencyWithdraw,
+    LargeWithdrawalThresholdSet, ReserveSet, Withdraw, WithdrawTo, WithdrawalCosignerSet,
 };
 pub use payflow_shared::ContractHealth;
 pub use types::{DataKey, OperationWindow, ReserveUpdate, SpendLimit, SpendWindow, UpgradeRecord};
@@ -126,9 +131,10 @@ mod contract {
     use super::{
         contract, contractimpl, token, Address, BytesN, ContractExecutable, ContractHealth,
         ContractUpgraded, DataKey, Debit, Deposit, DepositCapSet, DepositFor, EmergencyWithdraw,
-        Env, Error, OperationWindow, ReserveSet, ReserveUpdate, SpendLimit, SpendWindow, String,
-        UpgradeRecord, Vec, Withdraw, WithdrawTo, BPS_DENOMINATOR, DEFAULT_RESERVE_CAP_BPS,
-        INSTANCE_BUMP, INSTANCE_THRESHOLD, MAX_BALANCES_PER_CALL, MAX_RESERVE_UPDATES,
+        Env, Error, LargeWithdrawalThresholdSet, OperationWindow, ReserveSet, ReserveUpdate,
+        SpendLimit, SpendWindow, String, UpgradeRecord, Vec, Withdraw, WithdrawTo,
+        WithdrawalCosignerSet, BPS_DENOMINATOR, DEFAULT_RESERVE_CAP_BPS, INSTANCE_BUMP,
+        INSTANCE_THRESHOLD, MAX_BALANCES_PER_CALL, MAX_RESERVE_UPDATES,
         MAX_VAULT_OPERATIONS_PER_WINDOW, PERSIST_BUMP, PERSIST_THRESHOLD,
         VAULT_OPERATION_WINDOW_SECS, ZERO_ACCOUNT, ZERO_CONTRACT,
     };
@@ -434,7 +440,9 @@ mod contract {
         /// stops them leaving by accident while a mandate is counting on them.
         ///
         /// # Auth
-        /// Requires authorization from `user`.
+        /// Requires authorization from `user`. Above the large-withdrawal
+        /// threshold, a `user` with a co-signer also needs the co-signer's
+        /// authorization for this exact call (#433).
         ///
         /// # Events
         /// Emits [`Withdraw`].
@@ -453,6 +461,7 @@ mod contract {
             amount: i128,
         ) -> Result<(), Error> {
             user.require_auth();
+            Self::require_cosigner_for(&env, &user, amount);
             Self::require_recipient(&env, &user)?;
             let new_balance = Self::do_withdraw(&env, &user, &token, amount)?;
 
@@ -482,6 +491,8 @@ mod contract {
         ///
         /// # Auth
         /// Requires authorization from `user`. `to` needs no authorization.
+        /// Above the large-withdrawal threshold, a `user` with a co-signer also
+        /// needs the co-signer's authorization for this exact call (#433).
         ///
         /// # Events
         /// Emits [`WithdrawTo`].
@@ -501,6 +512,7 @@ mod contract {
             amount: i128,
         ) -> Result<(), Error> {
             user.require_auth();
+            Self::require_cosigner_for(&env, &user, amount);
             Self::require_recipient(&env, &to)?;
             let new_balance = Self::do_withdraw(&env, &user, &token, amount)?;
 
@@ -530,7 +542,9 @@ mod contract {
         /// `set_reserve(.., 0)`, after which this takes the rest.
         ///
         /// # Auth
-        /// Requires authorization from `user`.
+        /// Requires authorization from `user`. When the amount taken is above
+        /// the large-withdrawal threshold, a `user` with a co-signer also needs
+        /// the co-signer's authorization for this exact call (#433).
         ///
         /// # Events
         /// Emits [`Withdraw`] for a non-empty balance, and nothing at all for an
@@ -553,6 +567,9 @@ mod contract {
                 // Nothing to move: no transfer, no event, no state change.
                 return Ok(0);
             }
+            // The amount is only known here, so the co-signer check follows
+            // the balance read; it still precedes every write and transfer.
+            Self::require_cosigner_for(&env, &user, amount);
 
             Self::record_operation(&env, &user, &token)?;
 
@@ -568,6 +585,145 @@ mod contract {
             }
             .publish(&env);
             Ok(amount)
+        }
+
+        /// Designate `cosigner` as the second signer `subscriber`'s large
+        /// withdrawals need (#433).
+        ///
+        /// Once a co-signer is set, any `withdraw`, `withdraw_to` or
+        /// `withdraw_all` that moves more than
+        /// [`large_withdrawal_threshold`](Self::large_withdrawal_threshold)
+        /// needs both the subscriber's and the co-signer's authorization of
+        /// that exact call. Withdrawals at or below the threshold, and
+        /// subscription charges, still need only their usual signer.
+        ///
+        /// Replacing an existing co-signer needs the current co-signer's
+        /// authorization too. Otherwise a stolen subscriber key could swap
+        /// the co-signer for one the attacker controls and then withdraw
+        /// everything, which is what the co-signer exists to prevent.
+        ///
+        /// # Auth
+        /// Requires authorization from `subscriber`, and from the current
+        /// co-signer when one is already set.
+        ///
+        /// # Events
+        /// Emits [`WithdrawalCosignerSet`].
+        ///
+        /// # Errors
+        /// Returns [`Error::InvalidAddress`] if `cosigner` is `subscriber`
+        /// itself or this vault, or [`Error::ZeroAddress`] if it is the zero
+        /// address (#236): none of them can provide an independent signature.
+        pub fn set_withdrawal_cosigner(
+            env: Env,
+            subscriber: Address,
+            cosigner: Address,
+        ) -> Result<(), Error> {
+            subscriber.require_auth();
+            if let Some(current) = Self::read_cosigner(&env, &subscriber) {
+                current.require_auth();
+            }
+
+            if cosigner == subscriber || cosigner == env.current_contract_address() {
+                return Err(Error::InvalidAddress);
+            }
+            Self::require_recipient(&env, &cosigner)?;
+
+            let key = DataKey::WithdrawalCosigner(subscriber.clone());
+            let p = env.storage().persistent();
+            p.set(&key, &cosigner);
+            p.extend_ttl(&key, PERSIST_THRESHOLD, PERSIST_BUMP);
+
+            WithdrawalCosignerSet {
+                subscriber,
+                cosigner: Some(cosigner),
+            }
+            .publish(&env);
+            Ok(())
+        }
+
+        /// Remove `subscriber`'s withdrawal co-signer (#433), after which
+        /// every withdrawal needs only the subscriber's signature again.
+        ///
+        /// # Auth
+        /// Requires authorization from both `subscriber` and the current
+        /// co-signer, so neither can drop the protection alone.
+        ///
+        /// # Events
+        /// Emits [`WithdrawalCosignerSet`] with `cosigner: None`.
+        ///
+        /// # Errors
+        /// Returns [`Error::CosignerNotSet`] if `subscriber` has no co-signer.
+        pub fn remove_withdrawal_cosigner(env: Env, subscriber: Address) -> Result<(), Error> {
+            subscriber.require_auth();
+            let current = Self::read_cosigner(&env, &subscriber).ok_or(Error::CosignerNotSet)?;
+            current.require_auth();
+
+            env.storage()
+                .persistent()
+                .remove(&DataKey::WithdrawalCosigner(subscriber.clone()));
+
+            WithdrawalCosignerSet {
+                subscriber,
+                cosigner: None,
+            }
+            .publish(&env);
+            Ok(())
+        }
+
+        /// The co-signer `subscriber` designated for large withdrawals, if any
+        /// (#433).
+        pub fn withdrawal_cosigner(env: Env, subscriber: Address) -> Option<Address> {
+            Self::read_cosigner(&env, &subscriber)
+        }
+
+        /// Set the amount above which a withdrawal needs the subscriber's
+        /// co-signer (#433). The amount is in each token's smallest unit and
+        /// applies to every token; 0 (the default) turns the requirement off.
+        ///
+        /// A withdrawal of exactly `threshold` needs only the subscriber. The
+        /// threshold only affects subscribers who designated a co-signer with
+        /// [`set_withdrawal_cosigner`](Self::set_withdrawal_cosigner): the
+        /// co-signer is opt-in, so raising or lowering the threshold never
+        /// traps the funds of a subscriber who has none.
+        ///
+        /// # Auth
+        /// Requires authorization from `admin`, which must be the configured
+        /// admin.
+        ///
+        /// # Events
+        /// Emits [`LargeWithdrawalThresholdSet`].
+        ///
+        /// # Errors
+        /// Returns [`Error::NotInitialized`] if no admin is configured,
+        /// [`Error::NotAdmin`] if `admin` is not the configured admin, or
+        /// [`Error::InvalidAmount`] if `threshold < 0`.
+        pub fn set_large_withdrawal_threshold(
+            env: Env,
+            admin: Address,
+            threshold: i128,
+        ) -> Result<(), Error> {
+            admin.require_auth();
+            let configured: Address =
+                load_instance_or_err(&env, &DataKey::Admin, Error::NotInitialized)?;
+            if admin != configured {
+                return Err(Error::NotAdmin);
+            }
+            if threshold < 0 {
+                return Err(Error::InvalidAmount);
+            }
+
+            let instance = env.storage().instance();
+            instance.set(&DataKey::LargeWithdrawalThreshold, &threshold);
+            instance.extend_ttl(INSTANCE_THRESHOLD, INSTANCE_BUMP);
+
+            LargeWithdrawalThresholdSet { admin, threshold }.publish(&env);
+            Ok(())
+        }
+
+        /// The amount above which a withdrawal needs the subscriber's
+        /// co-signer (#433). 0 means no threshold.
+        pub fn large_withdrawal_threshold(env: Env) -> i128 {
+            Self::read_large_withdrawal_threshold(&env)
         }
 
         /// Debit a subscriber and pay `to`. Restricted to the subscription
@@ -1236,6 +1392,37 @@ mod contract {
     }
 
     impl Vault {
+        /// Require `user`'s co-signer to authorize this call when `amount` is
+        /// above the large-withdrawal threshold (#433). A no-op when no
+        /// threshold is set, the amount is within it, or `user` has no
+        /// co-signer.
+        fn require_cosigner_for(env: &Env, user: &Address, amount: i128) {
+            let threshold = Self::read_large_withdrawal_threshold(env);
+            if threshold <= 0 || amount <= threshold {
+                return;
+            }
+            if let Some(cosigner) = Self::read_cosigner(env, user) {
+                cosigner.require_auth();
+            }
+        }
+
+        fn read_large_withdrawal_threshold(env: &Env) -> i128 {
+            env.storage()
+                .instance()
+                .get(&DataKey::LargeWithdrawalThreshold)
+                .unwrap_or(0)
+        }
+
+        fn read_cosigner(env: &Env, user: &Address) -> Option<Address> {
+            let key = DataKey::WithdrawalCosigner(user.clone());
+            let p = env.storage().persistent();
+            let cosigner = p.get::<_, Address>(&key)?;
+            // A live protection must not lapse through archival while the
+            // subscriber is still using the vault.
+            p.extend_ttl(&key, PERSIST_THRESHOLD, PERSIST_BUMP);
+            Some(cosigner)
+        }
+
         /// Reject an unset transfer destination before any balance is written
         /// or any token is moved (#236).
         fn require_recipient(env: &Env, to: &Address) -> Result<(), Error> {

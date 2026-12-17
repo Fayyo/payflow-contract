@@ -214,6 +214,32 @@ mandates with referrers or keeper tips. No mandate can now refund more than the
 merchant actually collected. Existing mandates without referrers or tips are
 unaffected.
 
+### Large withdrawals can require a co-signer (#433)
+
+A subscriber can designate a co-signer with
+`vault:set_withdrawal_cosigner(subscriber, cosigner)`, and the vault admin sets
+a threshold with `set_large_withdrawal_threshold(admin, threshold)`. Once both
+are in place, any `withdraw`, `withdraw_to` or `withdraw_all` that moves more
+than the threshold needs the subscriber's **and** the co-signer's authorization
+of that exact call; otherwise the host rejects it before anything is written or
+transferred.
+
+- **Opt-in.** The threshold only gates subscribers who designated a co-signer,
+  so setting it never traps funds of subscribers who have none. A threshold of
+  0 (the default) disables the requirement; a withdrawal of exactly the
+  threshold needs only the subscriber.
+- **The co-signer cannot be bypassed by the key it guards against.** Replacing
+  a co-signer needs the current co-signer's signature, and removing one
+  (`remove_withdrawal_cosigner`) needs both. A stolen subscriber key alone can
+  neither swap the co-signer for its own nor drop it.
+- **Charges are unaffected.** `debit` and the mandate debit paths are
+  authorized by the subscription contract for charges the subscriber already
+  mandated; they are not withdrawals.
+- **Known limitation.** The threshold applies per call. A stolen subscriber key
+  can still withdraw up to the threshold in each call, bounded by the #314
+  operation limit (8 calls per (user, token) per 60 s). Pick the threshold with
+  that in mind; a cumulative per-window allowance would be a follow-up.
+
 ## Token Address Validation (#235)
 
 - `vault::set_token_allowed` (when `allowed == true`) and `plan-registry::create_plan` reject zero/burn addresses (`CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4`, `GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF`) and self-referential contract addresses with `Error::InvalidAddress`.
