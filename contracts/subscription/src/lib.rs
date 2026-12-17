@@ -4,6 +4,24 @@
 //! permissionlessly when due, debiting the subscriber's vault balance and
 //! splitting proceeds between merchant, protocol fees, and optional keeper tips.
 //!
+//! ## Authorization and cross-network replay (#440)
+//!
+//! Every mutating entry point authorizes its signer with the host's
+//! `require_auth`; none accepts a signature as an argument or verifies one
+//! itself. What a signer signs for `require_auth` is the hash of a
+//! `HashIdPreimageSorobanAuthorization`, which carries the network id
+//! (SHA-256 of the network passphrase), a single-use nonce, an expiration
+//! ledger and the exact contract, function and arguments. An authorization
+//! signed for testnet therefore commits to testnet's passphrase and fails on
+//! mainnet, and the reverse.
+//!
+//! Keep it that way: an entry point that verified a signature over its own
+//! arguments (an ed25519 or secp256 check in contract code) would sit outside that envelope
+//! and need to bind the network id, this contract's address and a nonce by
+//! hand. `cross_network_replay` in the tests forges a cross-network
+//! authorization against subscriber entry points and fails if any accepts it,
+//! and a source check there fails the build if a raw signature check appears.
+//!
 //! ## Resource costs
 //!
 //! All storage TTLs are expressed in ledgers (~5s each). Instance storage

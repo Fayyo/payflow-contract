@@ -240,6 +240,27 @@ transferred.
   operation limit (8 calls per (user, token) per 60 s). Pick the threshold with
   that in mind; a cumulative per-window allowance would be a follow-up.
 
+### Authorization is bound to the network (#440)
+
+An authorization signed for testnet cannot be replayed on mainnet (or the
+reverse). Every mutating entry point in all three contracts authorizes through
+the host's `require_auth`, and the payload a signer signs for it is the hash of
+`HashIdPreimageSorobanAuthorization`: the network id (SHA-256 of the network
+passphrase), a single-use nonce, an expiration ledger, and the exact contract,
+function and arguments. No entry point accepts a signature as an argument or
+verifies one itself, so there is no contract-level signature scheme that could
+omit the network.
+
+`cross_network_replay` in the subscription tests signs real ed25519
+authorization entries for testnet, proves they work on testnet, and replays the
+identical bytes on a mainnet-configured ledger, where `subscribe`, `set_paused`,
+`set_max_charges` and `cancel` all reject them and leave state unchanged. A
+control test shows the same call signed for mainnet succeeds there, so the
+rejection is down to the network id alone. A source check in the same module
+fails if a raw signature primitive (`ed25519_verify`, `secp256k1_recover`,
+`secp256r1_verify`) is ever added to the subscription contract: such a check
+would have to bind the network id, contract address and a nonce by hand.
+
 ## Token Address Validation (#235)
 
 - `vault::set_token_allowed` (when `allowed == true`) and `plan-registry::create_plan` reject zero/burn addresses (`CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4`, `GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF`) and self-referential contract addresses with `Error::InvalidAddress`.
