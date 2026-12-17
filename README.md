@@ -138,7 +138,10 @@ ledger's entry size limit.
 
 **Paged reads.** `merchant_plans`, `token_plans`, `merchant_mandates` and `subscriber_mandates`
 take `start` and `limit` and return at most 50 ids (`MAX_PAGE`), because one
-transaction may touch at most 100 ledger entries. Each has a matching
+transaction may touch at most 100 ledger entries. `list_plans_by_token(token,
+start, limit)` searches the catalogue for every plan that accepts a token; it
+reads the per-token index, so its cost does not grow with the number of plans
+in other tokens. Each has a matching
 `*_count` function, and `next_plan_id` tells a client how many plans exist.
 `mandate_terms` returns a mandate's price, period, fee, charge/spend/pause
 caps, one-off cap, current pause state and next due time in one read.

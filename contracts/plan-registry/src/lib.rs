@@ -34,6 +34,7 @@
 //! | `merchant_plans` | 0 | 0 | ≤50 (index slots) | 0 | Page size ≤50 |
 //! | `token_plan_count` | 0 | 0 | 1 (count) | 0 | |
 //! | `token_plans` | 0 | 0 | ≤50 (index slots) | 0 | Page size ≤50 |
+//! | `list_plans_by_token` | 0 | 0 | 1 (count) + ≤50 (index slots) | 0 | Page size ≤50; index lookup, no scan (#435) |
 //! | `merchant_plan_listings` | 0 | 0 | ≤100 (index slots + Plans) | 0 | Page size ≤50 |
 //! | `token_plan_listings` | 0 | 0 | ≤100 (index slots + Plans) | 0 | Page size ≤50 |
 //! | `next_plan_id` | 1 (NextPlanId) | 0 | 0 | 0 | |
@@ -914,19 +915,27 @@ mod contract {
         /// Ids of the plans accepting `token`, oldest first, starting at
         /// position `start`. Returns at most `min(limit, MAX_PAGE)` ids.
         pub fn token_plans(env: Env, token: Address, start: u32, limit: u32) -> Vec<u64> {
-            let len = Self::token_plan_count(env.clone(), token.clone());
-            let end = start.saturating_add(limit.min(MAX_PAGE)).min(len);
-            let mut out = Vec::new(&env);
-            for i in start..end {
-                if let Some(id) = env
-                    .storage()
-                    .persistent()
-                    .get::<_, u64>(&DataKey::TokenPlan(token.clone(), i))
-                {
-                    out.push_back(id);
-                }
-            }
-            out
+            Self::token_index_page(&env, &token, start, limit)
+        }
+
+        /// Search the catalogue for every plan that accepts `token` (#435),
+        /// active or not, oldest first.
+        ///
+        /// Pagination: `start` is the position in the token's index (0 for
+        /// the first page) and at most `min(limit, MAX_PAGE)` ids come back.
+        /// Ask for the next page with `start + returned.len()`; a page shorter
+        /// than the requested limit is the last one. `token_plan_count(token)`
+        /// gives the total up front.
+        ///
+        /// The lookup reads the per-token index that `create_plan` and
+        /// `create_plans` append to (`TokenPlanCount` + `TokenPlan`), never the
+        /// plans themselves. A page costs one storage read for the count plus
+        /// one per returned id, however many plans other tokens have, so the
+        /// view stays within Soroban's read limits as the registry grows. A
+        /// multi-token plan is indexed under every token it accepts, and a
+        /// plan's tokens are frozen at creation, so the index never goes stale.
+        pub fn list_plans_by_token(env: Env, token: Address, start: u32, limit: u32) -> Vec<u64> {
+            Self::token_index_page(&env, &token, start, limit)
         }
 
         /// Listing rows for the plans `merchant` published, in the same order
@@ -1155,6 +1164,22 @@ mod contract {
             }
             .publish(&env);
             Ok(())
+        }
+
+        /// One page of the per-token plan index: positions `start..start+limit`
+        /// (capped at `MAX_PAGE` and at the index length). Reads only the
+        /// count and the requested index slots, never a `Plan` entry.
+        fn token_index_page(env: &Env, token: &Address, start: u32, limit: u32) -> Vec<u64> {
+            let p = env.storage().persistent();
+            let len: u32 = p.get(&DataKey::TokenPlanCount(token.clone())).unwrap_or(0);
+            let end = start.saturating_add(limit.min(MAX_PAGE)).min(len);
+            let mut out = Vec::new(env);
+            for i in start..end {
+                if let Some(id) = p.get::<_, u64>(&DataKey::TokenPlan(token.clone(), i)) {
+                    out.push_back(id);
+                }
+            }
+            out
         }
 
         fn listings(env: &Env, ids: Vec<u64>) -> Vec<PlanListing> {

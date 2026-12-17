@@ -74,6 +74,7 @@ declare -A allowlist_plan_registry=(
     [plan_charge_terms]=1  # view: the plan fields a charge settlement needs
     [merchant_plan_count]=1
     [merchant_plans]=1
+    [list_plans_by_token]=1  # view: index lookup (#435)
     [next_plan_id]=1
     [admin]=1
     [version]=1

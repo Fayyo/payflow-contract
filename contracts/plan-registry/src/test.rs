@@ -2049,6 +2049,197 @@ fn token_plans_pages_are_bounded() {
     assert_eq!(client.token_plans(&token, &u32::MAX, &u32::MAX).len(), 0);
 }
 
+// ---------------------------------------------------------------------------
+// list_plans_by_token (#435)
+// ---------------------------------------------------------------------------
+
+/// Publish `count` single-token plans for `token` in batches of
+/// `MAX_BATCH_PLANS`, returning their ids in creation order.
+fn publish_plans_for_token(
+    env: &Env,
+    client: &PlanRegistryClient,
+    merchant: &Address,
+    token: &Address,
+    count: u32,
+) -> std::vec::Vec<u64> {
+    let mut ids = std::vec::Vec::new();
+    let mut remaining = count;
+    while remaining > 0 {
+        let batch = remaining.min(MAX_BATCH_PLANS);
+        let mut plans = Vec::new(env);
+        for _ in 0..batch {
+            plans.push_back(batch_plan(env, token, 1_000, "Plan"));
+        }
+        ids.extend(client.create_plans(merchant, &plans).iter());
+        remaining -= batch;
+    }
+    ids
+}
+
+#[test]
+fn list_plans_by_token_finds_every_plan_accepting_the_token() {
+    let (env, client, _) = setup();
+    let merchant_a = Address::generate(&env);
+    let merchant_b = Address::generate(&env);
+    let usdc = Address::generate(&env);
+    let xlm = Address::generate(&env);
+    let eurc = Address::generate(&env);
+
+    // Interleave tokens and merchants so the result cannot be a contiguous
+    // id range by accident.
+    let usdc_only = client.create_plans(
+        &merchant_a,
+        &soroban_sdk::vec![&env, batch_plan(&env, &usdc, 1_000, "USDC")],
+    );
+    let xlm_only = client.create_plans(
+        &merchant_b,
+        &soroban_sdk::vec![&env, batch_plan(&env, &xlm, 1_000, "XLM")],
+    );
+    let mut multi = batch_plan(&env, &usdc, 2_000, "USDC or XLM");
+    multi.accepted_tokens = soroban_sdk::vec![&env, xlm.clone(), usdc.clone()];
+    let multi = client.create_plans(&merchant_b, &soroban_sdk::vec![&env, multi]);
+    let usdc_second = client.create_plans(
+        &merchant_b,
+        &soroban_sdk::vec![&env, batch_plan(&env, &usdc, 3_000, "USDC 2")],
+    );
+
+    let (usdc_only, xlm_only, multi, usdc_second) = (
+        usdc_only.get(0).unwrap(),
+        xlm_only.get(0).unwrap(),
+        multi.get(0).unwrap(),
+        usdc_second.get(0).unwrap(),
+    );
+
+    // An inactive plan is still a plan that accepts the token: the search
+    // reports the catalogue, and callers filter on `active` if they need to.
+    client.set_plan_active(&merchant_a, &usdc_only, &false);
+
+    assert_eq!(
+        client.list_plans_by_token(&usdc, &0, &10),
+        soroban_sdk::vec![&env, usdc_only, multi, usdc_second]
+    );
+    // A multi-token plan is found under each token it accepts.
+    assert_eq!(
+        client.list_plans_by_token(&xlm, &0, &10),
+        soroban_sdk::vec![&env, xlm_only, multi]
+    );
+    // A token no plan accepts has an empty result, not an error.
+    assert_eq!(client.list_plans_by_token(&eurc, &0, &10).len(), 0);
+
+    // Every returned plan really accepts the token, and the result agrees
+    // with the count and with the existing token_plans view.
+    for id in client.list_plans_by_token(&usdc, &0, &10).iter() {
+        assert!(client.get_plan(&id).accepted_tokens.contains(&usdc));
+    }
+    assert_eq!(
+        client.list_plans_by_token(&usdc, &0, &10).len(),
+        client.token_plan_count(&usdc)
+    );
+    assert_eq!(
+        client.list_plans_by_token(&usdc, &0, &10),
+        client.token_plans(&usdc, &0, &10)
+    );
+}
+
+#[test]
+fn list_plans_by_token_is_paginated() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let other = Address::generate(&env);
+
+    // Unrelated plans interleaved with the token's own.
+    let mut expected = std::vec::Vec::new();
+    for _ in 0..3 {
+        publish_plans_for_token(&env, &client, &merchant, &other, 2);
+        expected.extend(publish_plans_for_token(
+            &env, &client, &merchant, &token, 20,
+        ));
+    }
+    let total = client.token_plan_count(&token);
+    assert_eq!(total, 60);
+
+    // Walk the pages the way a client would, by `start + page.len()`.
+    let mut seen = std::vec::Vec::new();
+    let mut start = 0;
+    loop {
+        let page = client.list_plans_by_token(&token, &start, &7);
+        assert!(page.len() <= 7);
+        seen.extend(page.iter());
+        if page.len() < 7 {
+            break;
+        }
+        start += page.len();
+    }
+    assert_eq!(seen, expected);
+
+    // A page is capped at MAX_PAGE however large the requested limit.
+    let first = client.list_plans_by_token(&token, &0, &u32::MAX);
+    assert_eq!(first.len(), MAX_PAGE);
+    assert_eq!(
+        first.iter().collect::<std::vec::Vec<_>>(),
+        expected[..MAX_PAGE as usize]
+    );
+    let rest = client.list_plans_by_token(&token, &MAX_PAGE, &u32::MAX);
+    assert_eq!(
+        rest.iter().collect::<std::vec::Vec<_>>(),
+        expected[MAX_PAGE as usize..]
+    );
+
+    // Out-of-range and empty pages are empty, never an error.
+    assert_eq!(client.list_plans_by_token(&token, &0, &0).len(), 0);
+    assert_eq!(client.list_plans_by_token(&token, &total, &10).len(), 0);
+    assert_eq!(
+        client
+            .list_plans_by_token(&token, &u32::MAX, &u32::MAX)
+            .len(),
+        0
+    );
+}
+
+/// Ledger entries the last top-level call read, from either storage tier.
+fn read_entries(env: &Env) -> u32 {
+    let resources = env.cost_estimate().resources();
+    resources.disk_read_entries + resources.memory_read_entries
+}
+
+#[test]
+fn list_plans_by_token_reads_the_index_not_the_catalogue() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let other = Address::generate(&env);
+
+    let ids = publish_plans_for_token(&env, &client, &merchant, &token, 3);
+    publish_plans_for_token(&env, &client, &merchant, &other, 20);
+
+    let page = client.list_plans_by_token(&token, &0, &10);
+    assert_eq!(page.iter().collect::<std::vec::Vec<_>>(), ids);
+    let reads_small_catalogue = read_entries(&env);
+
+    // Grow the catalogue tenfold with plans for another token. A full scan
+    // would read every one of them; the index lookup must not notice.
+    publish_plans_for_token(&env, &client, &merchant, &other, 200);
+    assert_eq!(client.next_plan_id(), 224);
+
+    let page = client.list_plans_by_token(&token, &0, &10);
+    assert_eq!(page.iter().collect::<std::vec::Vec<_>>(), ids);
+    let reads_large_catalogue = read_entries(&env);
+    assert_eq!(
+        reads_small_catalogue, reads_large_catalogue,
+        "list_plans_by_token must cost the same however many unrelated plans exist"
+    );
+
+    // Each returned id costs exactly one index slot: the count is read once
+    // and no Plan entry is loaded.
+    client.list_plans_by_token(&token, &0, &1);
+    let reads_single = read_entries(&env);
+    assert_eq!(reads_large_catalogue - reads_single, 2);
+    client.list_plans_by_token(&other, &0, &0);
+    let reads_empty = read_entries(&env);
+    assert_eq!(reads_single - reads_empty, 1);
+}
+
 #[test]
 fn set_plan_name_renames_only_the_label() {
     let (env, client, _) = setup();
