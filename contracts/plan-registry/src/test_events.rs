@@ -253,3 +253,37 @@ fn plan_transferred_layout() {
         },
     );
 }
+
+#[test]
+fn plan_categories_set_layout() {
+    let env = Env::default();
+    snapshot(
+        &env,
+        "plan_categories_set",
+        super::PlanCategoriesSet::spec_xdr(),
+        &super::PlanCategoriesSet {
+            merchant: address(&env),
+            plan_id: 7,
+            categories: soroban_sdk::vec![
+                &env,
+                String::from_str(&env, "saas"),
+                String::from_str(&env, "media")
+            ],
+        },
+    );
+}
+
+#[test]
+fn plan_pre_charge_notice_set_layout() {
+    let env = Env::default();
+    snapshot(
+        &env,
+        "plan_pre_charge_notice_set",
+        super::PlanPreChargeNoticeSet::spec_xdr(),
+        &super::PlanPreChargeNoticeSet {
+            merchant: address(&env),
+            plan_id: 7,
+            pre_charge_notice_ledgers: 17_280,
+        },
+    );
+}

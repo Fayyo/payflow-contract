@@ -102,6 +102,42 @@ sequenceDiagram
 If the vault cannot cover a due charge, anyone may call `flag_failed_charge`,
 which asks the vault `can_debit` and records the failure without moving money.
 
+## Pre-charge notice (#437)
+
+A merchant can ask for subscribers to be warned before each recurring charge
+by setting the plan's notice window in ledgers (about 5 seconds each). The
+contract cannot run on a timer, so a keeper or indexer triggers the notice once
+the window opens; the backend listens for `ChargeUpcoming` and notifies the
+subscriber. Each billing cycle is announced at most once, and the notice never
+changes when or how much is charged.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor M as Merchant
+    actor K as Keeper / indexer (anyone)
+    participant Reg as PlanRegistry
+    participant Sub as Subscription
+    participant B as Backend
+
+    M->>Reg: set_plan_pre_charge_notice(merchant, plan_id, N)
+    Note over Reg: N ≤ MAX_PRE_CHARGE_NOTICE_LEDGERS (30 days);<br/>0 turns notices off
+    Note over Reg: events: PlanPreChargeNoticeSet
+    Note over K: poll can_notify_upcoming_charge(mandate_id),<br/>or wait until next_charge - N × SECONDS_PER_LEDGER
+    K->>Sub: notify_upcoming_charge(mandate_id)
+    Note over Sub: read Mandate: active at next_charge, under its caps,<br/>not yet due (MandateNotFound, MandateNotActive,<br/>MaxChargesReached, ChargeAlreadyDue)
+    Sub->>Reg: pre_charge_notice_ledgers(plan_id)
+    Reg-->>Sub: N
+    Sub--xK: ChargeNoticeDisabled if N = 0,<br/>ChargeNoticeTooEarly before the window opens
+    Sub->>Reg: plan_charges_paused(plan_id)
+    Reg-->>Sub: bool
+    Sub--xK: PlanChargesPaused, or ChargeNoticeAlreadySent<br/>if this cycle was announced
+    Note over Sub: record ChargeNoticeSent = next_charge
+    Sub-->>K: due_at (next_charge)
+    Note over Sub: events: ChargeUpcoming
+    Sub-)B: ChargeUpcoming(mandate_id, merchant, subscriber,<br/>plan_id, token, amount, due_at, notice_ledgers)
+```
+
 ## One-off extra charge
 
 The subscriber can authorize a one-time cap separately from the recurring

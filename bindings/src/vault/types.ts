@@ -53,9 +53,6 @@ export const Error = {
    * An amount calculation would overflow `i128`. `debit_split` rejects a
    * wrapped total rather than under-charging; `top_up_target` rejects a
    * wrapped funding target rather than reporting an incorrect shortfall.
-   * `amount_a + amount_b` passed to `debit_split` would overflow `i128`.
-   * The split is rejected rather than wrapped, because a wrapped total
-   * would under-charge the subscriber.
    */
   3011 : { message: "AmountOverflow" },
   /**
@@ -78,7 +75,6 @@ export const Error = {
    * repeatedly rewrites balances and emits events; it resets when the
    * window rolls over.
    */
-  3015 : { message: "RateLimitExceeded" }
   3015 : { message: "RateLimitExceeded" },
   /**
    * A token transfer did not move exactly the requested amount, so the
@@ -92,17 +88,6 @@ export const Error = {
    */
   3017 : { message: "ZeroAddress" },
   /**
-   * A bulk reserve update contains no entries.
-   */
-  3018 : { message: "EmptyReserveBatch" },
-  /**
-   * A bulk reserve update exceeds `MAX_RESERVE_UPDATES`.
-   */
-  3019 : { message: "ReserveBatchTooLarge" },
-  /**
-   * A bulk reserve update contains the same mandate more than once.
-   */
-  3020 : { message: "DuplicateReserve" }
    * The reserve would take the subscriber's total reserve above the cap the
    * vault was deployed with (#348). A minimum free balance therefore stays
    * withdrawable no matter how many mandates the subscriber reserves for.
@@ -112,7 +97,54 @@ export const Error = {
    * `__constructor` was given a reserve cap above 10,000 basis points
    * (100% of the balance), which is not a meaningful cap (#348).
    */
-  3019 : { message: "InvalidReserveCap" }
+  3019 : { message: "InvalidReserveCap" },
+  /**
+   * `accept_admin` was called with no pending admin handover, or after the
+   * proposal was already accepted (#238).
+   */
+  3020 : { message: "PendingAdminNotFound" },
+  /**
+   * The address accepting the admin role is not the one the current admin
+   * proposed in `propose_admin` (#238).
+   */
+  3021 : { message: "NotPendingAdmin" },
+  /**
+   * A configured address is the contract itself or otherwise invalid for
+   * this role (#282).
+   */
+  3022 : { message: "InvalidAddress" },
+  /**
+   * `balances` was given more than 20 tokens in a single call (#38).
+   */
+  3023 : { message: "TooManyTokens" },
+  /**
+   * A bulk reserve update contains no entries.
+   */
+  3024 : { message: "EmptyReserveBatch" },
+  /**
+   * A bulk reserve update exceeds `MAX_RESERVE_UPDATES`.
+   */
+  3025 : { message: "ReserveBatchTooLarge" },
+  /**
+   * A bulk reserve update contains the same mandate more than once.
+   */
+  3026 : { message: "DuplicateReserve" },
+  /**
+   * A `withdraw` or `withdraw_to` would leave the subscriber's balance for
+   * the token below the admin-configured minimum (#432). `withdraw_all`,
+   * the deliberate full exit, is not subject to the minimum.
+   */
+  3027 : { message: "BelowMinBalance" },
+  /**
+   * `deposit_for` was called by an account that is not the subscriber's
+   * designated operator (#431).
+   */
+  3028 : { message: "NotOperator" },
+  /**
+   * The `admin` passed to an admin entry point is not the configured
+   * admin (#432).
+   */
+  3029 : { message: "NotAdmin" }
 }
 
 /**
@@ -244,22 +276,6 @@ export interface WithdrawEvent {
 }
 
 /**
- * Emitted when one account pays into another account's vault balance, for
- * example an employer funding an employee's subscriptions. `from` is the
- * payer: the account whose tokens moved and whose authorization was required.
- */
-export interface DepositForEvent {
-  name: "DepositFor";
-  data: {
-    from: string;
-    user: string;
-    token: string;
-    amount?: bigint;
-    balance?: bigint;
-  };
-}
-
-/**
  * Emitted when a subscriber sets, changes or releases the reserve earmarked
  * for one mandate (#295). `amount` is the mandate's new reserve (0 means
  * released) and `reserved_total` the subscriber's total reserve for the
@@ -326,6 +342,24 @@ export interface WithdrawToEvent {
 }
 
 /**
+ * Emitted when a subscriber designates, replaces or removes the operator
+ * allowed to `deposit_for` them (#431).
+ */
+export interface OperatorSetEvent {
+  name: "OperatorSet";
+  data: {
+    /**
+     * Subscriber whose operator changed.
+     */
+    subscriber: string;
+    /**
+     * New operator, or `None` when the subscriber removed it.
+     */
+    operator?: string | null;
+  };
+}
+
+/**
  * Emitted when the admin sets the per-token deposit cap of a subscriber.
  */
 export interface DepositCapSetEvent {
@@ -347,6 +381,24 @@ export interface DepositCapSetEvent {
 }
 
 /**
+ * Emitted when the admin changes the minimum balance a `withdraw` or
+ * `withdraw_to` must leave behind (#432).
+ */
+export interface MinBalanceSetEvent {
+  name: "MinBalanceSet";
+  data: {
+    /**
+     * Admin that changed the setting.
+     */
+    admin: string;
+    /**
+     * New minimum, in the token's smallest unit. 0 disables it.
+     */
+    min?: bigint;
+  };
+}
+
+/**
  * Emitted when the admin replaces this contract's wasm. Persistent state is
  * untouched by an upgrade; the new code reads the keys the old code wrote.
  */
@@ -357,7 +409,56 @@ export interface ContractUpgradedEvent {
     new_wasm_hash?: Uint8Array;
   };
 }
-    export type ContractEvent = DebitEvent | DepositEvent | WithdrawEvent | DepositForEvent | ReserveSetEvent | WithdrawToEvent | DepositCapSetEvent | ContractUpgradedEvent;
+
+/**
+ * Emitted when a subscriber's designated operator (for example a custody
+ * wallet) deposits into the subscriber's vault balance on their behalf
+ * (#431). `operator` is the account whose tokens moved and whose
+ * authorization was required; `subscriber` owns the credited balance.
+ */
+export interface DelegatedDepositEvent {
+  name: "DelegatedDeposit";
+  data: {
+    /**
+     * Designated operator that paid for the deposit.
+     */
+    operator: string;
+    /**
+     * Subscriber whose balance was credited.
+     */
+    subscriber: string;
+    /**
+     * Token contract address of the deposited asset.
+     */
+    token: string;
+    /**
+     * Amount of tokens deposited.
+     */
+    amount?: bigint;
+    /**
+     * Updated balance of the subscriber for this token.
+     */
+    balance?: bigint;
+  };
+}
+
+/**
+ * Emitted when the vault admin releases all per-mandate reserves for a
+ * subscriber via `emergency_withdraw` (#341).
+ */
+export interface EmergencyWithdrawEvent {
+  name: "EmergencyWithdraw";
+  data: {
+    /**
+     * Subscriber whose per-mandate reserves were released.
+     */
+    subscriber: string;
+    /**
+     * Sum of released reserves across all mandates for the token.
+     */
+    amount?: bigint;
+  };
+}
 
 /**
  * Read-only deployment identity and wiring information.
@@ -384,4 +485,5 @@ export interface ContractHealth {
    */
   version: string;
 }
-    export type ContractEvent = DebitEvent | DepositEvent | WithdrawEvent | DepositForEvent | ReserveSetEvent | WithdrawToEvent | DepositCapSetEvent | ContractUpgradedEvent;
+    export type ContractEvent = DebitEvent | DepositEvent | WithdrawEvent | ReserveSetEvent | WithdrawToEvent | OperatorSetEvent | DepositCapSetEvent | MinBalanceSetEvent | ContractUpgradedEvent | DelegatedDepositEvent | EmergencyWithdrawEvent;
+    

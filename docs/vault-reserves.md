@@ -72,7 +72,7 @@ In the table below, `R` is `reserved(user, token, mandate_id)` before the call,
 
 | Operation | Contract | `reserved(mandate_id)` delta | `reserved_total` delta | `unreserved_balance` delta | Events emitted |
 |---|---|---|---|---|---|
-| `deposit(..., amt)` / `deposit_for(..., amt)` | Vault | `0` | `0` | `+amt` | `Deposit` / `DepositFor` |
+| `deposit(..., amt)` / `deposit_for(..., amt)` (designated operator, #431) | Vault | `0` | `0` | `+amt` | `Deposit` / `DelegatedDeposit` |
 | `subscribe` / `subscribe_at` | Subscription | `0` | `0` | `0` | `MandateUpdated`, `Subscribed`, `CommittedRevenueChanged` |
 | `subscribe_with_deposit(..., dep, ...)` | Subscription → Vault | `0` | `0` | `+dep` | `Deposit`, `MandateUpdated`, `Subscribed`, `CommittedRevenueChanged` |
 | `set_reserve(..., mandate_id, A)` where `A > R` | Vault | `+(A - R)` | `+(A - R)` | `-(A - R)` | `ReserveSet` |

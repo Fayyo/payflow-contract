@@ -37,6 +37,9 @@ pub struct PlanParams {
     pub keeper_bps: u32,
     /// Discovery category; may be empty.
     pub category: Symbol,
+    /// Taxonomy tags (#434): at most `MAX_CATEGORIES`, each 1 to
+    /// `MAX_CATEGORY_LEN` bytes of ASCII letters, digits and hyphens.
+    pub categories: Vec<String>,
     /// Link to the plan's terms, at most `MAX_TERMS_LEN` bytes.
     pub terms_uri: String,
     /// Unix seconds after which the plan stops accepting subscribers;
@@ -105,4 +108,6 @@ pub struct PlanListing {
     pub period: u64,
     /// Whether the plan accepts new subscribers.
     pub active: bool,
+    /// Taxonomy tags the merchant attached to the plan (#434).
+    pub categories: Vec<String>,
 }

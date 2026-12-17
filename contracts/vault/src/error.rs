@@ -81,13 +81,16 @@ pub enum Error {
     ReserveBatchTooLarge = 3025,
     /// A bulk reserve update contains the same mandate more than once.
     DuplicateReserve = 3026,
+    /// A `withdraw` or `withdraw_to` would leave the subscriber's balance for
+    /// the token below the admin-configured minimum (#432). `withdraw_all`,
+    /// the deliberate full exit, is not subject to the minimum.
+    BelowMinBalance = 3027,
+    /// `deposit_for` was called by an account that is not the subscriber's
+    /// designated operator (#431).
+    NotOperator = 3028,
     /// The `admin` passed to an admin entry point is not the configured
-    /// admin. (3027 and 3028 are reserved for #432 and #431, which are in
-    /// review alongside this change.)
+    /// admin (#432).
     NotAdmin = 3029,
-    /// `remove_withdrawal_cosigner` was called for a subscriber who has no
-    /// co-signer (#433).
-    CosignerNotSet = 3030,
 }
 
 impl From<Error> for ErrorCode {

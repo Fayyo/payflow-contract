@@ -1,4 +1,5 @@
 import {Address} from '@stellar/stellar-sdk';
+
     /**
  * Errors returned by the subscription contract.
  */
@@ -191,29 +192,121 @@ export const Error = {
    */
   2040 : { message: "UnexpectedTransferAmount" },
   /**
+   * `accept_admin` was called with no pending admin handover, or after the
+   * proposal was already accepted (#238).
+   */
+  2041 : { message: "PendingAdminNotFound" },
+  /**
+   * The address accepting the admin role is not the one the current admin
+   * proposed in `propose_admin` (#238).
+   */
+  2042 : { message: "NotPendingAdmin" },
+  /**
+   * The requested mandate ID has been tombstoned after deletion and cannot
+   * be reused (#368).
+   */
+  2043 : { message: "MandateIdTombstoned" },
+  /**
+   * The requested mandate ID is already assigned to an existing mandate (#368).
+   */
+  2044 : { message: "MandateAlreadyExists" },
+  /**
+   * The requested mandate ID is invalid (mandate IDs start at 1) (#368).
+   */
+  2045 : { message: "InvalidMandateId" },
+  /**
+   * An active or paused mandate cannot be deleted until it is cancelled or
+   * completed (#368).
+   */
+  2046 : { message: "MandateStillActive" },
+  /**
+   * A configured address is the contract itself or otherwise invalid for
+   * this role (#282).
+   */
+  2047 : { message: "InvalidAddress" },
+  /**
+   * `flag_failed_charge` was called inside the plan's frozen retry window
+   * (#343). The charge may still succeed, so no failure is recorded until
+   * the window closes.
+   */
+  2048 : { message: "RetryWindowActive" },
+  /**
+   * A `discount_bps` of `10_000` or greater would make the charge amount zero
+   * or negative, which is not a valid price (#37).
+   */
+  2049 : { message: "InvalidDiscount" },
+  /**
+   * A mandate has entered the `PastDue` lifecycle state: it has missed a
+   * charge and the subscriber's vault balance is too low to settle it (#34).
+   */
+  2050 : { message: "MandatePastDue" },
+  /**
+   * `mark_past_due` was called on a mandate that is not currently due, or
+   * whose vault balance is sufficient to cover the charge (#34).
+   */
+  2051 : { message: "NotPastDue" },
+  /**
+   * A mandate was submitted for `report_usage` but it does not belong to
+   * the calling merchant (#35).
+   */
+  2052 : { message: "UsageNotForMerchant" },
+  /**
+   * `report_usage` was called with an amount that exceeds the mandate's
+   * `max_amount` ceiling set at subscription time (#35).
+   */
+  2053 : { message: "UsageExceedsMaxAmount" },
+  /**
+   * `report_usage` was called more than once in the same billing period for
+   * this mandate, which is not allowed (#35).
+   */
+  2054 : { message: "UsageAlreadyReported" },
+  /**
    * No subscriber-authorized one-off charge is pending.
    */
-  2041 : { message: "ExtraChargeNotAuthorized" },
+  2055 : { message: "ExtraChargeNotAuthorized" },
   /**
    * A one-off charge exceeds the subscriber-authorized cap.
    */
-  2042 : { message: "ExtraChargeExceedsCap" },
+  2056 : { message: "ExtraChargeExceedsCap" },
   /**
    * The mandate's one-time extra-charge authorization has already been used.
    */
-  2043 : { message: "ExtraChargeAlreadyUsed" }
+  2057 : { message: "ExtraChargeAlreadyUsed" },
+  /**
    * Cancellation, an upgrade, or a mandate cap would prevent the mandate
    * from completing its frozen minimum number of billing periods.
    */
-  2040 : { message: "MinimumCommitmentNotMet" }
+  2058 : { message: "MinimumCommitmentNotMet" },
+  /**
    * The subscriber's unreserved vault balance cannot cover one period's
    * charge for a new mandate.
    */
-  2041 : { message: "InsufficientBalance" }
+  2059 : { message: "InsufficientBalance" },
+  /**
    * The selected token is not accepted by the requested plan.
    */
-  2041 : { message: "TokenNotAccepted" }
+  2060 : { message: "TokenNotAccepted" },
+  /**
+   * The mandate's plan has no pre-charge notice window configured, so
+   * there is no `ChargeUpcoming` to emit (#437).
+   */
+  2061 : { message: "ChargeNoticeDisabled" },
+  /**
+   * The charge is further away than the plan's pre-charge notice window
+   * (#437); try again once the window opens.
+   */
+  2062 : { message: "ChargeNoticeTooEarly" },
+  /**
+   * The charge is already due, so it is no longer upcoming (#437).
+   */
+  2063 : { message: "ChargeAlreadyDue" },
+  /**
+   * A `ChargeUpcoming` notice was already emitted for this billing cycle
+   * (#437).
+   */
+  2064 : { message: "ChargeNoticeAlreadySent" }
 }
+
 /**
  * A standing authorization from a subscriber to a merchant, bounded in
  * amount, frequency, total number of charges and total spend.
@@ -231,6 +324,18 @@ export interface Mandate {
    * Unix seconds when the mandate was opened.
    */
   created_at: bigint;
+  /**
+   * Discount on the mandate's `amount` in basis points, set by the merchant.
+   * A `discount_bps` of `1_000` means the subscriber pays 90% of the normal
+   * price. 0 means no discount is active. Discounts can only lower the price.
+   */
+  discount_bps: number;
+  /**
+   * Number of remaining charges for which the discount still applies. After
+   * each charged period the counter decrements; at 0 the full `amount` is
+   * restored. 0 means no discount is active.
+   */
+  discount_charges: number;
   /**
    * Maximum amount a one-off charge may debit. Zero means no authorization
    * is pending; a successful one-off charge consumes the authorization.
@@ -266,6 +371,13 @@ export interface Mandate {
    */
   last_charge: bigint;
   /**
+   * Maximum metered amount per billing period (#35). 0 means this is a
+   * standard (non-metered) mandate that always charges the fixed `amount`.
+   * When non-zero, the merchant reports actual usage each period via
+   * `report_usage`, and the charge takes that reported amount instead.
+   */
+  max_amount: bigint;
+  /**
    * 0 means open-ended.
    */
   max_charges: number;
@@ -287,8 +399,8 @@ export interface Mandate {
    */
   merchant: string;
   /**
-   * Minimum number of billing periods to complete before subscriber
-   * cancellation. Mandates opened before this field existed decode to 0.
+   * Minimum number of billing periods the subscriber committed to before
+   * they may cancel, frozen from the plan at sign-up. 0 means none.
    */
   minimum_commitment: number;
   /**
@@ -316,7 +428,7 @@ export interface Mandate {
    */
   plan_id: bigint;
   /**
-   * Plan terms copied at sign-up.
+   * Plan terms copied at sign-up (or at the last plan upgrade).
    */
   plan_snapshot: PlanSnapshot;
   /**
@@ -386,6 +498,17 @@ export interface ChargeQuote {
    * The merchant's share after both the protocol fee and the keeper tip.
    */
   merchant_amount: bigint;
+  /**
+   * Unix seconds at which the retry window closes, computed as `due_at`
+   * plus the frozen window. Equals `due_at` when there is no window, so a
+   * client can always compare one deadline.
+   */
+  retry_at: bigint;
+  /**
+   * Ledger-count retry window frozen into the mandate at sign-up (#343).
+   * `None` means a failed charge may be flagged as soon as it is due.
+   */
+  retry_window_ledgers: number | null;
 }
 
 /**
@@ -471,6 +594,11 @@ export interface MandateTerms {
    */
   max_total: bigint;
   /**
+   * Minimum number of billing periods to complete before subscriber
+   * cancellation. Mandates opened before this field existed decode to 0.
+   */
+  minimum_commitment: number;
+  /**
    * Unix seconds when the next scheduled charge falls due.
    */
   next_charge: bigint;
@@ -478,6 +606,17 @@ export interface MandateTerms {
    * Whether a pause currently prevents charging.
    */
   paused: boolean;
+  /**
+   * Billing period in seconds.
+   */
+  period: bigint;
+  /**
+   * Plan terms copied at sign-up.
+   */
+  plan_snapshot: PlanSnapshot;
+}
+
+/**
  * Plan terms captured when a mandate is opened or upgraded. The registry's
  * mutable state (such as charging pause status) remains authoritative.
  */
@@ -515,7 +654,12 @@ export interface PlanSnapshot {
   /**
    * Reached `max_charges` or `max_total`. Irreversible.
    */
-  { tag: "Completed"; values: void };
+  { tag: "Completed"; values: void } |
+  /**
+   * Due but vault balance insufficient; pending cancellation (#34).
+   * A successful `charge` while in this state restores `Active`.
+   */
+  { tag: "PastDue"; values: void };
 
 /**
  * A single contract upgrade record.
@@ -1063,6 +1207,31 @@ export interface PauseChangedEvent {
 }
 
 /**
+ * Emitted when a referral share is paid out to a referrer on a successful charge (#364).
+ */
+export interface ReferralPaidEvent {
+  name: "ReferralPaid";
+  data: {
+    /**
+     * ID of the charged mandate.
+     */
+    mandate_id: bigint;
+    /**
+     * Account receiving the referral reward.
+     */
+    referrer: string;
+    /**
+     * SEP-41 token the reward was paid in.
+     */
+    token?: string;
+    /**
+     * Amount paid to the referrer out of the merchant share.
+     */
+    amount?: bigint;
+  };
+}
+
+/**
  * Emitted when a subscriber changes the seat count on their mandate.
  *
  * The new seat count takes effect from the next charge; no money moves at the
@@ -1091,6 +1260,121 @@ export interface SeatsChangedEvent {
 }
 
 /**
+ * Emitted when a mandate transitions into the `PastDue` state (#34).
+ */
+export interface MarkedPastDueEvent {
+  name: "MarkedPastDue";
+  data: {
+    /**
+     * ID of the mandate that is past due.
+     */
+    mandate_id: bigint;
+    /**
+     * Merchant owed the missed charge.
+     */
+    merchant: string;
+    /**
+     * Subscriber whose vault balance was insufficient.
+     */
+    subscriber: string;
+    /**
+     * Unix seconds when the mandate was marked past due.
+     */
+    past_due_since?: bigint;
+  };
+}
+
+/**
+ * Emitted when a merchant reports metered usage for a mandate (#35).
+ */
+export interface UsageReportedEvent {
+  name: "UsageReported";
+  data: {
+    /**
+     * ID of the mandate for which usage was reported.
+     */
+    mandate_id: bigint;
+    /**
+     * Merchant reporting the usage.
+     */
+    merchant: string;
+    /**
+     * Amount of usage reported for the current billing period.
+     */
+    amount?: bigint;
+  };
+}
+
+/**
+ * Emitted ahead of a recurring charge, at most once per billing cycle, when
+ * the mandate's plan has a pre-charge notice window (#437). The subscription
+ * contract cannot run on a timer, so a keeper or indexer triggers it with
+ * `notify_upcoming_charge` once the window opens; the backend listens for it
+ * to warn the subscriber before the debit.
+ *
+ * Topics mirror [`ChargeFailed`] so one filter on `merchant` or `subscriber`
+ * catches both the warning and a later failure.
+ */
+export interface ChargeUpcomingEvent {
+  name: "ChargeUpcoming";
+  data: {
+    /**
+     * ID of the mandate about to be charged.
+     */
+    mandate_id: bigint;
+    /**
+     * Merchant that will be paid.
+     */
+    merchant: string;
+    /**
+     * Subscriber who will be debited; the topic a notification service
+     * filters on.
+     */
+    subscriber: string;
+    /**
+     * Plan the mandate bills against.
+     */
+    plan_id?: bigint;
+    /**
+     * Token the charge is denominated in.
+     */
+    token?: string;
+    /**
+     * Amount `charge` would debit if settled now: the frozen price with any
+     * active discount applied, or the usage reported so far for a metered
+     * mandate.
+     */
+    amount?: bigint;
+    /**
+     * Unix seconds the charge falls due (`next_charge`).
+     */
+    due_at?: bigint;
+    /**
+     * The plan's notice window, in ledgers, when the notice was emitted.
+     */
+    notice_ledgers?: number;
+  };
+}
+
+/**
+ * Emitted when a subscriber deletes a cancelled or completed mandate,
+ * removing its record from storage and permanently tombstoning its ID (#368).
+ */
+export interface MandateDeletedEvent {
+  name: "MandateDeleted";
+  data: {
+    /**
+     * ID of the deleted and tombstoned mandate.
+     */
+    mandate_id: bigint;
+    /**
+     * Account of the subscriber who deleted the mandate.
+     */
+    subscriber: string;
+  };
+}
+
+/**
  * Emitted after every state change to a mandate, carrying a complete snapshot
  * of the mandate so indexers do not have to reconstruct state or risk drift
  * from missed intermediate events.
@@ -1110,6 +1394,27 @@ export interface MandateUpdatedEvent {
 }
 
 /**
+ * Emitted when a past-due mandate is cancelled after the grace period (#34).
+ */
+export interface PastDueExpiredEvent {
+  name: "PastDueExpired";
+  data: {
+    /**
+     * ID of the cancelled mandate.
+     */
+    mandate_id: bigint;
+    /**
+     * Subscriber whose mandate was cancelled.
+     */
+    subscriber: string;
+    /**
+     * Unix seconds when the mandate was first marked past due.
+     */
+    past_due_since?: bigint;
+  };
+}
+
+/**
  * Emitted when the admin replaces this contract's wasm. Persistent state is
  * untouched by an upgrade; the new code reads the keys the old code wrote.
  * Named `ContractUpgraded` because `Upgraded` is already taken by the
@@ -1120,6 +1425,31 @@ export interface ContractUpgradedEvent {
   data: {
     admin: string;
     new_wasm_hash?: Uint8Array;
+  };
+}
+
+/**
+ * Emitted when a merchant attaches a discount to a mandate (#37).
+ */
+export interface DiscountAttachedEvent {
+  name: "DiscountAttached";
+  data: {
+    /**
+     * ID of the mandate receiving the discount.
+     */
+    mandate_id: bigint;
+    /**
+     * Merchant who attached the discount.
+     */
+    merchant: string;
+    /**
+     * Discount in basis points of the mandate's amount (e.g. 1000 = 10% off).
+     */
+    discount_bps?: number;
+    /**
+     * Number of charges for which the discount applies.
+     */
+    discount_charges?: number;
   };
 }
 
@@ -1244,10 +1574,6 @@ export interface CommittedRevenueChangedEvent {
      */
     token?: string;
     /**
-     * Previous committed amount per period.
-     */
-    old_committed?: bigint;
-    /**
      * New committed amount per period.
      */
     new_committed?: bigint;
@@ -1257,7 +1583,6 @@ export interface CommittedRevenueChangedEvent {
     period?: bigint;
   };
 }
-    export type ContractEvent = ChargedEvent | RefundedEvent | UpgradedEvent | CancelledEvent | FeeChangedEvent | SubscribedEvent | ChargeFailedEvent | ExtraChargedEvent | MandateEndedEvent | PauseChangedEvent | SeatsChangedEvent | MandateUpdatedEvent | ContractUpgradedEvent | MandateCompletedEvent | MaxChargesChangedEvent | MandateTransferredEvent | ProtocolPauseChangedEvent | ExtraChargeCapChangedEvent | CommittedRevenueChangedEvent;
 
 /**
  * Read-only deployment identity and wiring information.
@@ -1284,4 +1609,5 @@ export interface ContractHealth {
    */
   version: string;
 }
-    export type ContractEvent = ChargedEvent | RefundedEvent | UpgradedEvent | CancelledEvent | FeeChangedEvent | SubscribedEvent | ChargeFailedEvent | MandateEndedEvent | PauseChangedEvent | SeatsChangedEvent | MandateUpdatedEvent | ContractUpgradedEvent | MandateCompletedEvent | MaxChargesChangedEvent | MandateTransferredEvent | ProtocolPauseChangedEvent | CommittedRevenueChangedEvent;
+    export type ContractEvent = ChargedEvent | RefundedEvent | UpgradedEvent | CancelledEvent | FeeChangedEvent | SubscribedEvent | ChargeFailedEvent | ExtraChargedEvent | MandateEndedEvent | PauseChangedEvent | ReferralPaidEvent | SeatsChangedEvent | MarkedPastDueEvent | UsageReportedEvent | ChargeUpcomingEvent | MandateDeletedEvent | MandateUpdatedEvent | PastDueExpiredEvent | ContractUpgradedEvent | DiscountAttachedEvent | MandateCompletedEvent | MaxChargesChangedEvent | MandateTransferredEvent | ProtocolPauseChangedEvent | ExtraChargeCapChangedEvent | CommittedRevenueChangedEvent;
+    

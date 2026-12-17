@@ -9,6 +9,14 @@ change the contract interface.
 
 ### Changed
 
+- **#431: `vault:deposit_for` is restricted to a designated operator.** A
+  subscriber designates one operator (for example a custody wallet) with
+  `set_operator(subscriber, Option<operator>)`; `deposit_for(operator,
+  subscriber, token, amount)` now requires that operator's authorization and
+  returns `NotOperator` for anyone else. The event is renamed from
+  `DepositFor` to `DelegatedDeposit` (topics `operator`, `subscriber`,
+  `token`). Integrators that funded arbitrary subscribers must have them
+  designate an operator first; regenerate bindings.
 - **#271: lean committed-revenue events.** Omit the previous committed amount
   from `CommittedRevenueChanged`; indexers derive it from their preceding
   projection. No contract state transitions or transfer amounts change.
@@ -16,6 +24,24 @@ change the contract interface.
 
 ### Added
 
+- **#432: `vault:set_min_balance(admin, min)`.** `withdraw` and
+  `withdraw_to` return `BelowMinBalance` when they would leave less than the
+  admin-configured minimum (default 0, today's behaviour). `withdraw_all`
+  remains the guaranteed full exit; debits are unaffected. Emits
+  `MinBalanceSet`; read with `min_balance()`.
+- **#434: plan categories.** `Plan`, `PlanParams` and `PlanListing` carry
+  `categories: Vec<String>` (at most 5 tags of 1-32 ASCII letters, digits or
+  hyphens). `create_plans` publishes them, `set_plan_categories` retags a
+  plan (event `PlanCategoriesSet`), and `list_plans(start_id, limit,
+  category)` lists plans filtered by tag. `Plan` gained a field, so the
+  subscription contract and bindings must be upgraded together.
+- **#437: pre-charge notices.** `plan-registry:set_plan_pre_charge_notice`
+  sets how many ledgers before a charge subscribers may be warned (event
+  `PlanPreChargeNoticeSet`). A keeper or indexer calls the permissionless
+  `subscription:notify_upcoming_charge(mandate_id)` once that window opens; it
+  emits `ChargeUpcoming` at most once per billing cycle.
+  `can_notify_upcoming_charge` is the read-only check. Documented in the new
+  events reference, `docs/events.md`.
 - **CI: contract interface spec.** Each contract's spec JSON is generated in
   CI and committed under `spec/`. A PR that changes a contract interface
   without updating `spec/` fails CI, and the spec diff is shown in the job

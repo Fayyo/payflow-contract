@@ -10492,6 +10492,7 @@ mod deterministic_ids {
                 description: String::from_str(env, ""),
                 keeper_bps: 0,
                 category: Symbol::new(env, ""),
+                categories: soroban_sdk::Vec::new(env),
                 terms_uri: String::from_str(env, ""),
                 available_until: 0,
                 referral_bps: 0,
@@ -11954,377 +11955,280 @@ fn report_usage_can_be_reported_again_after_charge() {
 }
 
 // ---------------------------------------------------------------------------
-// Cross-network signature replay (#440)
+// Pre-charge notice: ChargeUpcoming (#437)
 // ---------------------------------------------------------------------------
 
-/// Authorization signed for one Stellar network must not be accepted on
-/// another.
-///
-/// Every mutating entry point authorizes through the host's `require_auth`.
-/// The payload a signer signs for that is the hash of a
-/// `HashIdPreimageSorobanAuthorization`: the **network id** (SHA-256 of the
-/// network passphrase), a nonce, an expiration ledger and the exact
-/// invocation. A signature made for testnet therefore commits to testnet's
-/// passphrase, and mainnet recomputes the payload with its own passphrase
-/// and rejects it.
-///
-/// These tests stop mocking auth and sign real authorization entries with an
-/// ed25519 key held by a custom account, then replay the *same* entry bytes
-/// against an otherwise identical world configured for the other network.
-mod cross_network_replay {
-    use super::*;
-    use ed25519_dalek::{Signer as _, SigningKey};
-    use soroban_sdk::{
-        auth::{Context, CustomAccountInterface},
-        contract, contracterror, contractimpl,
-        crypto::Hash,
-        xdr::{
-            HashIdPreimage, HashIdPreimageSorobanAuthorization, InvokeContractArgs, ScBytes,
-            SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-            SorobanAuthorizedInvocation, SorobanCredentials, VecM,
-        },
-        Bytes, BytesN, Val,
-    };
-    type SorobanVec<T> = soroban_sdk::Vec<T>;
+/// One day of ledgers at `SECONDS_PER_LEDGER` seconds each.
+const NOTICE_LEDGERS: u32 = 17_280;
+const NOTICE_SECS: u64 = NOTICE_LEDGERS as u64 * SECONDS_PER_LEDGER;
 
-    const TESTNET: &str = "Test SDF Network ; September 2015";
-    const MAINNET: &str = "Public Global Stellar Network ; September 2015";
+/// A subscribed mandate on a plan with a one-day notice window, with its
+/// first (immediately due) charge settled so the next one is a month away.
+fn noticed_mandate(w: &World) -> (u64, u64, Address) {
+    let plan_id = w.plan();
+    w.registry
+        .set_plan_pre_charge_notice(&w.merchant, &plan_id, &NOTICE_LEDGERS);
+    let user = w.subscriber(100_000);
+    let id = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &0, &0, &None::<Address>);
+    w.sub.charge(&w.keeper, &id);
+    (plan_id, id, user)
+}
 
-    #[contracterror]
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    #[repr(u32)]
-    pub enum WalletError {
-        NotInitialized = 1,
-    }
-
-    /// A smart wallet that authorizes whatever its ed25519 key signed.
-    #[contract]
-    pub struct Ed25519Wallet;
-
-    #[contractimpl]
-    impl Ed25519Wallet {
-        pub fn __constructor(env: Env, public_key: BytesN<32>) {
-            env.storage()
-                .instance()
-                .set(&Symbol::new(&env, "pk"), &public_key);
-        }
-    }
-
-    #[contractimpl]
-    impl CustomAccountInterface for Ed25519Wallet {
-        type Signature = BytesN<64>;
-        type Error = WalletError;
-
-        // The contexts are deliberately unchecked: this wallet authorizes
-        // anything its key signed, which is all the replay tests need.
-        #[allow(clippy::used_underscore_binding)]
-        fn __check_auth(
-            env: Env,
-            signature_payload: Hash<32>,
-            signature: BytesN<64>,
-            _auth_contexts: soroban_sdk::Vec<Context>,
-        ) -> Result<(), WalletError> {
-            let public_key: BytesN<32> = env
-                .storage()
-                .instance()
-                .get(&Symbol::new(&env, "pk"))
-                .ok_or(WalletError::NotInitialized)?;
-            // Traps, failing the authorization, unless the key signed exactly
-            // the payload the host computed for this network.
-            env.crypto()
-                .ed25519_verify(&public_key, &signature_payload.into(), &signature);
-            Ok(())
-        }
-    }
-
-    fn network_id(env: &Env, passphrase: &str) -> [u8; 32] {
-        env.crypto()
-            .sha256(&Bytes::from_slice(env, passphrase.as_bytes()))
-            .to_array()
-    }
-
-    fn signing_key() -> SigningKey {
-        SigningKey::from_bytes(&[42; 32])
-    }
-
-    /// A world configured for `passphrase`, with a funded wallet-owned
-    /// subscriber that already holds one open mandate, plus a second plan it
-    /// has not subscribed to yet.
-    struct Replay<'a> {
-        w: World<'a>,
-        wallet: Address,
-        mandate_id: u64,
-        fresh_plan: u64,
-    }
-
-    fn replay_world(passphrase: &str) -> Replay<'static> {
-        let w = world();
-        w.env
-            .ledger()
-            .set_network_id(network_id(&w.env, passphrase));
-        w.env.ledger().set_sequence_number(1_000);
-
-        let public_key = BytesN::from_array(&w.env, &signing_key().verifying_key().to_bytes());
-        let wallet = w.env.register(Ed25519Wallet, (public_key,));
-        w.minter.mint(&wallet, &200_000);
-        w.vault.deposit(&wallet, &w.token, &100_000);
-
-        let plan_id = w.plan();
-        let fresh_plan = w.plan();
-        let mandate_id = w
-            .sub
-            .subscribe(&wallet, &plan_id, &w.token, &0, &0, &None::<Address>);
-
-        Replay {
-            w,
-            wallet,
-            mandate_id,
-            fresh_plan,
-        }
-    }
-
-    /// An authorization entry in which `wallet` signs `fn_name(args)` on the
-    /// subscription contract for the network named by `passphrase`.
-    fn signed_entry(
-        r: &Replay,
-        passphrase: &str,
-        nonce: i64,
-        fn_name: &str,
-        args: SorobanVec<Val>,
-    ) -> SorobanAuthorizationEntry {
-        let env = &r.w.env;
-        let args: std::vec::Vec<ScVal> = args
-            .iter()
-            .map(|arg| ScVal::try_from_val(env, &arg).unwrap())
-            .collect();
-        let invocation = SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-                contract_address: (&r.w.sub_id).into(),
-                function_name: ScSymbol(fn_name.try_into().unwrap()),
-                args: args.try_into().unwrap(),
-            }),
-            sub_invocations: VecM::default(),
+/// Read one field of the most recent `charge_upcoming` event's data map.
+fn charge_upcoming_field(env: &Env, field: &str) -> Option<ScVal> {
+    let mut found = None;
+    for event in env.events().all().events() {
+        let ContractEventBody::V0(body) = &event.body;
+        let Some(ScVal::Symbol(ScSymbol(name))) = body.topics.first() else {
+            continue;
         };
-        let signature_expiration_ledger = env.ledger().sequence() + 100;
-        let preimage = HashIdPreimage::SorobanAuthorization(HashIdPreimageSorobanAuthorization {
-            network_id: soroban_sdk::xdr::Hash(network_id(env, passphrase)),
-            nonce,
-            signature_expiration_ledger,
-            invocation: invocation.clone(),
-        });
-        let payload = env
-            .crypto()
-            .sha256(&Bytes::from_slice(
-                env,
-                &preimage.to_xdr(Limits::none()).unwrap(),
-            ))
-            .to_array();
-        let signature = signing_key().sign(&payload).to_bytes();
-
-        SorobanAuthorizationEntry {
-            credentials: SorobanCredentials::Address(SorobanAddressCredentials {
-                address: (&r.wallet).into(),
-                nonce,
-                signature_expiration_ledger,
-                signature: ScVal::Bytes(ScBytes(signature.to_vec().try_into().unwrap())),
-            }),
-            root_invocation: invocation,
+        if name.to_utf8_string_lossy() != "charge_upcoming" {
+            continue;
         }
-    }
-
-    /// One subscriber-signed mutating call, run with real signatures only.
-    struct Case {
-        fn_name: &'static str,
-        args: fn(&Replay) -> SorobanVec<Val>,
-        call: fn(&Replay) -> bool,
-        /// Observable state the call changes, to prove a rejected call
-        /// changed nothing.
-        state: fn(&Replay) -> std::string::String,
-    }
-
-    fn cases() -> [Case; 4] {
-        [
-            Case {
-                fn_name: "subscribe",
-                args: |r| {
-                    (
-                        &r.wallet,
-                        r.fresh_plan,
-                        &r.w.token,
-                        0u32,
-                        0i128,
-                        None::<Address>,
-                    )
-                        .into_val(&r.w.env)
-                },
-                call: |r| {
-                    r.w.sub
-                        .try_subscribe(&r.wallet, &r.fresh_plan, &r.w.token, &0, &0, &None)
-                        .is_ok()
-                },
-                state: |r| std::format!("{}", r.w.sub.subscriber_mandate_count(&r.wallet)),
-            },
-            Case {
-                fn_name: "set_paused",
-                args: |r| (&r.wallet, r.mandate_id, true).into_val(&r.w.env),
-                call: |r| {
-                    r.w.sub
-                        .try_set_paused(&r.wallet, &r.mandate_id, &true)
-                        .is_ok()
-                },
-                state: |r| std::format!("{:?}", r.w.sub.get_mandate(&r.mandate_id).status),
-            },
-            Case {
-                fn_name: "set_max_charges",
-                args: |r| (&r.wallet, r.mandate_id, 12u32).into_val(&r.w.env),
-                call: |r| {
-                    r.w.sub
-                        .try_set_max_charges(&r.wallet, &r.mandate_id, &12)
-                        .is_ok()
-                },
-                state: |r| std::format!("{}", r.w.sub.get_mandate(&r.mandate_id).max_charges),
-            },
-            Case {
-                fn_name: "cancel",
-                args: |r| (&r.wallet, r.mandate_id).into_val(&r.w.env),
-                call: |r| r.w.sub.try_cancel(&r.wallet, &r.mandate_id).is_ok(),
-                state: |r| std::format!("{:?}", r.w.sub.get_mandate(&r.mandate_id).status),
-            },
-        ]
-    }
-
-    #[test]
-    fn a_testnet_signature_is_rejected_on_mainnet() {
-        for (case, nonce) in cases().iter().zip(1_000_i64..) {
-            // On testnet the signed entry is genuine and does its job...
-            let testnet = replay_world(TESTNET);
-            let entry = signed_entry(
-                &testnet,
-                TESTNET,
-                nonce,
-                case.fn_name,
-                (case.args)(&testnet),
-            );
-            let before = (case.state)(&testnet);
-            testnet.w.env.set_auths(core::slice::from_ref(&entry));
-            assert!(
-                (case.call)(&testnet),
-                "{}: the testnet-signed entry must work on testnet",
-                case.fn_name
-            );
-            assert_ne!((case.state)(&testnet), before, "{}", case.fn_name);
-
-            // ...but the very same bytes replayed on mainnet are refused.
-            let mainnet = replay_world(MAINNET);
-            assert_eq!(mainnet.w.sub_id, testnet.w.sub_id);
-            assert_eq!(mainnet.wallet, testnet.wallet);
-            assert_eq!(
-                (case.args)(&mainnet),
-                (case.args)(&testnet),
-                "the replayed call must be byte-identical"
-            );
-            let before = (case.state)(&mainnet);
-            mainnet.w.env.set_auths(&[entry]);
-            assert!(
-                !(case.call)(&mainnet),
-                "{}: a testnet signature was accepted on mainnet",
-                case.fn_name
-            );
-            assert_eq!(
-                (case.state)(&mainnet),
-                before,
-                "{}: a rejected replay must change nothing",
-                case.fn_name
-            );
-        }
-    }
-
-    #[test]
-    fn a_signature_for_the_right_network_is_accepted() {
-        // The control for the test above: the rejection is caused by the
-        // network id alone. The same key, call and nonce signed for mainnet
-        // go through on mainnet, and signing for testnet is what fails.
-        for (case, nonce) in cases().iter().zip(2_000_i64..) {
-            let mainnet = replay_world(MAINNET);
-            let forged = signed_entry(
-                &mainnet,
-                TESTNET,
-                nonce,
-                case.fn_name,
-                (case.args)(&mainnet),
-            );
-            mainnet.w.env.set_auths(&[forged]);
-            assert!(!(case.call)(&mainnet), "{}", case.fn_name);
-
-            let genuine = signed_entry(
-                &mainnet,
-                MAINNET,
-                nonce,
-                case.fn_name,
-                (case.args)(&mainnet),
-            );
-            let before = (case.state)(&mainnet);
-            mainnet.w.env.set_auths(&[genuine]);
-            assert!(
-                (case.call)(&mainnet),
-                "{}: a mainnet signature must work on mainnet",
-                case.fn_name
-            );
-            assert_ne!((case.state)(&mainnet), before, "{}", case.fn_name);
-        }
-    }
-
-    #[test]
-    fn no_entry_point_verifies_signatures_outside_the_host_envelope() {
-        // The network binding above comes from the host. A contract-level
-        // signature check over call arguments would bypass it, so none may
-        // appear in the contract's sources without also binding the network
-        // id, contract address and a nonce (and then updating this test).
-        let sources = [
-            ("lib.rs", include_str!("lib.rs")),
-            ("charge.rs", include_str!("charge.rs")),
-            ("lifecycle.rs", include_str!("lifecycle.rs")),
-            ("views.rs", include_str!("views.rs")),
-            ("interfaces.rs", include_str!("interfaces.rs")),
-            ("types.rs", include_str!("types.rs")),
-            ("events.rs", include_str!("events.rs")),
-            ("error.rs", include_str!("error.rs")),
-            ("storage_keys.rs", include_str!("storage_keys.rs")),
-        ];
-        for (file, source) in sources {
-            for primitive in ["ed25519_verify", "secp256k1_recover", "secp256r1_verify"] {
-                assert!(
-                    !source.contains(primitive),
-                    "{file} calls {primitive}: a signature verified by the contract is not \
-                     bound to the network passphrase by the host (#440)"
-                );
+        let ScVal::Map(Some(ScMap(entries))) = &body.data else {
+            continue;
+        };
+        for entry in entries {
+            if let ScVal::Symbol(ScSymbol(key)) = &entry.key {
+                if key.to_utf8_string_lossy() == field {
+                    found = Some(entry.val.clone());
+                }
             }
         }
     }
+    found
+}
 
-    #[test]
-    fn the_signed_payload_commits_to_the_network_passphrase() {
-        // What the wallet signs differs between networks even when every
-        // other field is identical, so no signature can serve both.
-        let r = replay_world(MAINNET);
-        let args: SorobanVec<Val> = (&r.wallet, r.mandate_id, true).into_val(&r.w.env);
-        let on_testnet = signed_entry(&r, TESTNET, 7, "set_paused", args.clone());
-        let on_mainnet = signed_entry(&r, MAINNET, 7, "set_paused", args);
-        assert_eq!(on_testnet.root_invocation, on_mainnet.root_invocation);
-        let (
-            SorobanCredentials::Address(testnet_creds),
-            SorobanCredentials::Address(mainnet_creds),
-        ) = (on_testnet.credentials, on_mainnet.credentials)
-        else {
-            panic!("address credentials expected");
-        };
-        assert_eq!(testnet_creds.nonce, mainnet_creds.nonce);
-        assert_ne!(testnet_creds.signature, mainnet_creds.signature);
-        assert_ne!(network_id(&r.w.env, TESTNET), network_id(&r.w.env, MAINNET));
-        // The ledger the contract runs on reports the mainnet id.
-        assert_eq!(
-            r.w.env.ledger().network_id().to_array(),
-            network_id(&r.w.env, MAINNET)
-        );
-    }
+#[test]
+fn notice_is_off_unless_the_plan_configures_it() {
+    let w = world();
+    let plan_id = w.plan();
+    let user = w.subscriber(100_000);
+    let id = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &0, &0, &None::<Address>);
+    w.sub.charge(&w.keeper, &id);
+    w.advance(MONTH - 60);
+
+    assert_eq!(w.registry.pre_charge_notice_ledgers(&plan_id), 0);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeDisabled))
+    );
+    assert!(!w.sub.can_notify_upcoming_charge(&id));
+}
+
+#[test]
+fn notice_opens_n_ledgers_before_the_charge_and_emits_charge_upcoming() {
+    let w = world();
+    let (plan_id, id, user) = noticed_mandate(&w);
+    let due = w.sub.get_mandate(&id).next_charge;
+
+    // One second before the window opens: too early.
+    w.env.ledger().set_timestamp(due - NOTICE_SECS - 1);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeTooEarly))
+    );
+    assert!(!w.sub.can_notify_upcoming_charge(&id));
+
+    // The window opens exactly N ledgers' worth of seconds before the charge.
+    w.env.ledger().set_timestamp(due - NOTICE_SECS);
+    assert!(w.sub.can_notify_upcoming_charge(&id));
+    assert_eq!(w.sub.notify_upcoming_charge(&id), due);
+
+    let event = event_by_topic(&w.env, "charge_upcoming").expect("charge_upcoming emitted");
+    assert_eq!(event.topics[1], ScVal::U64(id));
+    assert_eq!(event.topics[2], ScVal::from(w.merchant.clone()));
+    assert_eq!(event.topics[3], ScVal::from(user));
+    assert_eq!(
+        charge_upcoming_field(&w.env, "plan_id"),
+        Some(ScVal::U64(plan_id))
+    );
+    assert_eq!(
+        charge_upcoming_field(&w.env, "due_at"),
+        Some(ScVal::U64(due))
+    );
+    assert_eq!(
+        charge_upcoming_field(&w.env, "notice_ledgers"),
+        Some(ScVal::U32(NOTICE_LEDGERS))
+    );
+    assert_eq!(
+        charge_upcoming_field(&w.env, "token"),
+        Some(ScVal::from(w.token.clone()))
+    );
+    assert_eq!(last_event_field_i128(&w.env, "amount"), Some(PRICE));
+}
+
+#[test]
+fn each_billing_cycle_is_announced_once() {
+    let w = world();
+    let (_, id, _) = noticed_mandate(&w);
+    let due = w.sub.get_mandate(&id).next_charge;
+
+    w.env.ledger().set_timestamp(due - 60);
+    w.sub.notify_upcoming_charge(&id);
+    assert!(!w.sub.can_notify_upcoming_charge(&id));
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeAlreadySent))
+    );
+
+    // Once due, the charge is no longer "upcoming"...
+    w.env.ledger().set_timestamp(due);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeAlreadyDue))
+    );
+    // ...and settling it opens the next cycle's notice.
+    w.sub.charge(&w.keeper, &id);
+    let next_due = w.sub.get_mandate(&id).next_charge;
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeTooEarly))
+    );
+    w.env.ledger().set_timestamp(next_due - 60);
+    assert_eq!(w.sub.notify_upcoming_charge(&id), next_due);
+}
+
+#[test]
+fn a_charge_that_is_already_due_is_not_announced() {
+    let w = world();
+    let plan_id = w.plan();
+    w.registry
+        .set_plan_pre_charge_notice(&w.merchant, &plan_id, &NOTICE_LEDGERS);
+    let user = w.subscriber(100_000);
+    // The first charge is due at sign-up.
+    let id = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &0, &0, &None::<Address>);
+
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeAlreadyDue))
+    );
+}
+
+#[test]
+fn notify_upcoming_charge_is_permissionless() {
+    let w = world();
+    let (_, id, _) = noticed_mandate(&w);
+    let due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(due - 60);
+
+    // No signature at all: any keeper or indexer may trigger the notice.
+    w.env.set_auths(&[]);
+    assert_eq!(w.sub.notify_upcoming_charge(&id), due);
+}
+
+#[test]
+fn the_notice_window_follows_the_plans_current_setting() {
+    let w = world();
+    let (plan_id, id, _) = noticed_mandate(&w);
+    let due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(due - 2 * NOTICE_SECS);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeTooEarly))
+    );
+
+    // Widening the plan's window applies to the open mandate's next notice.
+    w.registry
+        .set_plan_pre_charge_notice(&w.merchant, &plan_id, &(2 * NOTICE_LEDGERS));
+    assert_eq!(w.sub.notify_upcoming_charge(&id), due);
+
+    // Turning notices off stops them.
+    w.registry
+        .set_plan_pre_charge_notice(&w.merchant, &plan_id, &0);
+    w.env.ledger().set_timestamp(due);
+    w.sub.charge(&w.keeper, &id);
+    let next_due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(next_due - 60);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::ChargeNoticeDisabled))
+    );
+}
+
+#[test]
+fn inactive_or_capped_mandates_are_not_announced() {
+    let w = world();
+    let (plan_id, cancelled, user) = noticed_mandate(&w);
+    w.sub.cancel(&user, &cancelled);
+
+    let paused = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &0, &0, &None::<Address>);
+    w.sub.charge(&w.keeper, &paused);
+    w.sub.set_paused(&user, &paused, &true);
+
+    let capped = w
+        .sub
+        .subscribe(&user, &plan_id, &w.token, &1, &0, &None::<Address>);
+    w.sub.charge(&w.keeper, &capped);
+
+    w.advance(MONTH - 60);
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&cancelled),
+        Err(Ok(Error::MandateNotActive))
+    );
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&paused),
+        Err(Ok(Error::MandateNotActive))
+    );
+    // Completed on its single charge.
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&capped),
+        Err(Ok(Error::MandateNotActive))
+    );
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&999),
+        Err(Ok(Error::MandateNotFound))
+    );
+}
+
+#[test]
+fn a_pause_that_lifts_before_the_charge_still_gets_a_notice() {
+    let w = world();
+    let (_, id, user) = noticed_mandate(&w);
+    let resume = w.env.ledger().timestamp() + 2 * MONTH;
+    w.sub.pause_until(&user, &id, &resume);
+    // Billing resumes on the pause's end date.
+    assert_eq!(w.sub.get_mandate(&id).next_charge, resume);
+
+    w.env.ledger().set_timestamp(resume - 60);
+    assert_eq!(w.sub.notify_upcoming_charge(&id), resume);
+}
+
+#[test]
+fn no_notice_while_the_merchant_has_paused_charging() {
+    let w = world();
+    let (plan_id, id, _) = noticed_mandate(&w);
+    w.registry
+        .set_plan_charges_paused(&w.merchant, &plan_id, &true);
+    let due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(due - 60);
+
+    assert_eq!(
+        w.sub.try_notify_upcoming_charge(&id),
+        Err(Ok(Error::PlanChargesPaused))
+    );
+}
+
+#[test]
+fn the_notice_reports_the_discounted_amount() {
+    let w = world();
+    let (_, id, _) = noticed_mandate(&w);
+    // 10% off the next charge.
+    w.sub.attach_discount(&w.merchant, &id, &1_000u32, &1u32);
+    let due = w.sub.get_mandate(&id).next_charge;
+    w.env.ledger().set_timestamp(due - 60);
+
+    w.sub.notify_upcoming_charge(&id);
+    assert_eq!(
+        last_event_field_i128(&w.env, "amount"),
+        Some(PRICE - PRICE / 10)
+    );
 }

@@ -438,6 +438,41 @@ pub struct CommittedRevenueChanged {
     pub period: u64,
 }
 
+/// Emitted ahead of a recurring charge, at most once per billing cycle, when
+/// the mandate's plan has a pre-charge notice window (#437). The subscription
+/// contract cannot run on a timer, so a keeper or indexer triggers it with
+/// `notify_upcoming_charge` once the window opens; the backend listens for it
+/// to warn the subscriber before the debit.
+///
+/// Topics mirror [`ChargeFailed`] so one filter on `merchant` or `subscriber`
+/// catches both the warning and a later failure.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChargeUpcoming {
+    /// ID of the mandate about to be charged.
+    #[topic]
+    pub mandate_id: u64,
+    /// Merchant that will be paid.
+    #[topic]
+    pub merchant: Address,
+    /// Subscriber who will be debited; the topic a notification service
+    /// filters on.
+    #[topic]
+    pub subscriber: Address,
+    /// Plan the mandate bills against.
+    pub plan_id: u64,
+    /// Token the charge is denominated in.
+    pub token: Address,
+    /// Amount `charge` would debit if settled now: the frozen price with any
+    /// active discount applied, or the usage reported so far for a metered
+    /// mandate.
+    pub amount: i128,
+    /// Unix seconds the charge falls due (`next_charge`).
+    pub due_at: u64,
+    /// The plan's notice window, in ledgers, when the notice was emitted.
+    pub notice_ledgers: u32,
+}
+
 /// Emitted when a subscriber deletes a cancelled or completed mandate,
 /// removing its record from storage and permanently tombstoning its ID (#368).
 #[contractevent]

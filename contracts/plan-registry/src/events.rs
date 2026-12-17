@@ -167,6 +167,37 @@ pub struct PlanRenamed {
     pub name: String,
 }
 
+/// Emitted when a merchant sets or replaces a plan's category tags (#434),
+/// including when a batch-created plan is published with tags. An empty
+/// `categories` means the tags were cleared.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanCategoriesSet {
+    /// Merchant that owns the plan.
+    #[topic]
+    pub merchant: Address,
+    /// Plan whose tags changed.
+    #[topic]
+    pub plan_id: u64,
+    /// The plan's complete new tag list.
+    pub categories: Vec<String>,
+}
+
+/// Emitted when a merchant changes how many ledgers before a charge falls due
+/// subscribers on the plan may be notified (#437). 0 turns notices off.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlanPreChargeNoticeSet {
+    /// Merchant that owns the plan.
+    #[topic]
+    pub merchant: Address,
+    /// Plan whose notice window changed.
+    #[topic]
+    pub plan_id: u64,
+    /// New notice window in ledgers (about 5 seconds each).
+    pub pre_charge_notice_ledgers: u32,
+}
+
 /// Emitted when a plan's minimum commitment is changed.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]

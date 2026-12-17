@@ -148,6 +148,9 @@ caps, one-off cap, current pause state and next due time in one read.
 
 ## Sequence diagrams
 
+[`docs/events.md`](docs/events.md) is the events reference: every event each
+contract emits, with its topics and data fields.
+
 [`docs/sequence-diagrams.md`](docs/sequence-diagrams.md) shows the
 cross-contract calls (Subscription → PlanRegistry → Vault → token) for
 `subscribe`, `charge` and `cancel`, the errors each step can stop on, the

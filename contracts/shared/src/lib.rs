@@ -199,6 +199,12 @@ mod plan {
         /// the symbol alphabet, which is what makes them cheap to index; this
         /// may be empty, and it is frozen with the rest of the plan's terms.
         pub category: Symbol,
+        /// Merchant-chosen taxonomy tags such as `saas`, `media` or
+        /// `services` (#434). At most `MAX_CATEGORIES` entries, each 1 to
+        /// `MAX_CATEGORY_LEN` bytes of ASCII letters, digits and hyphens, no
+        /// duplicates. Unlike `category` these are metadata, not frozen
+        /// terms: the merchant may retag a plan with `set_plan_categories`.
+        pub categories: soroban_sdk::Vec<String>,
         /// Share of each charge paid to whichever account settles it, in basis
         /// points of the merchant's share. 0 means the merchant keeps it all.
         /// At most `MAX_KEEPER_BPS`; the registry rejects anything higher.

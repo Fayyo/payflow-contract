@@ -400,3 +400,24 @@ fn committed_revenue_changed_layout() {
         },
     );
 }
+
+#[test]
+fn charge_upcoming_layout() {
+    let env = Env::default();
+    let a = address(&env);
+    snapshot(
+        &env,
+        "charge_upcoming",
+        super::ChargeUpcoming::spec_xdr(),
+        &super::ChargeUpcoming {
+            mandate_id: 11,
+            merchant: a.clone(),
+            subscriber: a.clone(),
+            plan_id: 3,
+            token: a,
+            amount: 4_500,
+            due_at: 1_700_086_400,
+            notice_ledgers: 17_280,
+        },
+    );
+}

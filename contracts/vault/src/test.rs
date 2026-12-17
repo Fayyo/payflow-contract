@@ -1891,11 +1891,18 @@ fn debit_without_a_limit_writes_no_window_state() {
     assert!(!has_window, "an unlimited user must have no window entry");
 }
 
+/// A funded operator designated by a fresh subscriber (#431).
+fn operator_for(h: &Harness, funds: i128) -> (Address, Address) {
+    let operator = funded_user(h, funds);
+    let subscriber = Address::generate(&h.env);
+    h.vault.set_operator(&subscriber, &Some(operator.clone()));
+    (operator, subscriber)
+}
+
 #[test]
 fn deposit_for_credits_the_recipient_and_debits_the_payer() {
     let h = setup();
-    let from = funded_user(&h, 10_000);
-    let user = Address::generate(&h.env);
+    let (from, user) = operator_for(&h, 10_000);
 
     h.vault.deposit_for(&from, &user, &h.token, &4_000);
 
@@ -1910,22 +1917,19 @@ fn deposit_for_credits_the_recipient_and_debits_the_payer() {
 #[test]
 fn deposit_for_accumulates_on_the_recipients_balance() {
     let h = setup();
-    let from = funded_user(&h, 10_000);
-    let other = funded_user(&h, 10_000);
-    let user = Address::generate(&h.env);
+    let (from, user) = operator_for(&h, 10_000);
 
     h.vault.deposit_for(&from, &user, &h.token, &1_000);
-    h.vault.deposit_for(&other, &user, &h.token, &2_500);
+    h.vault.deposit_for(&from, &user, &h.token, &2_500);
 
     assert_eq!(h.vault.balance(&user, &h.token), 3_500);
     assert_eq!(h.token_client.balance(&h.vault_id), 3_500);
 }
 
 #[test]
-fn deposit_for_event_identifies_the_payer() {
+fn deposit_for_emits_delegated_deposit_naming_operator_and_subscriber() {
     let h = setup();
-    let from = funded_user(&h, 10_000);
-    let user = Address::generate(&h.env);
+    let (from, user) = operator_for(&h, 10_000);
 
     h.vault.deposit_for(&from, &user, &h.token, &4_000);
 
@@ -1935,18 +1939,19 @@ fn deposit_for_event_identifies_the_payer() {
     let ScVal::Symbol(ScSymbol(name)) = &body.topics[0] else {
         panic!("topic 0 is not a symbol");
     };
-    assert_eq!(name.to_utf8_string_lossy(), "deposit_for");
-    // from, user, token are the topics, in that order.
+    assert_eq!(name.to_utf8_string_lossy(), "delegated_deposit");
+    // operator, subscriber, token are the topics, in that order.
     assert_eq!(body.topics[1], ScVal::from(from));
     assert_eq!(body.topics[2], ScVal::from(user));
-    assert_eq!(body.topics[3], ScVal::from(h.token));
+    assert_eq!(body.topics[3], ScVal::from(h.token.clone()));
+    assert_eq!(last_event_i128(&h, "amount"), Some(4_000));
+    assert_eq!(last_event_i128(&h, "balance"), Some(4_000));
 }
 
 #[test]
 fn only_the_recipient_can_withdraw_gifted_funds() {
     let h = setup();
-    let from = funded_user(&h, 10_000);
-    let user = funded_user(&h, 0);
+    let (from, user) = operator_for(&h, 10_000);
 
     h.vault.deposit_for(&from, &user, &h.token, &4_000);
 
@@ -1956,8 +1961,8 @@ fn only_the_recipient_can_withdraw_gifted_funds() {
         Err(Ok(Error::InsufficientBalance))
     );
     // The recipient can withdraw everything, and only it receives the tokens.
-    // The payer's wallet keeps its remaining 6_000: the gift is gone and
-    // cannot be pulled back.
+    // The payer's wallet keeps its remaining 6_000: the deposit is gone and
+    // cannot be pulled back by the operator.
     assert!(h.vault.try_withdraw(&user, &h.token, &4_000).is_ok());
     assert_eq!(h.token_client.balance(&user), 4_000);
     assert_eq!(h.token_client.balance(&from), 6_000);
@@ -1967,8 +1972,7 @@ fn only_the_recipient_can_withdraw_gifted_funds() {
 #[test]
 fn deposit_for_rejects_non_positive_amount() {
     let h = setup();
-    let from = funded_user(&h, 10_000);
-    let user = Address::generate(&h.env);
+    let (from, user) = operator_for(&h, 10_000);
 
     assert_eq!(
         h.vault.try_deposit_for(&from, &user, &h.token, &0),
@@ -1985,8 +1989,7 @@ fn deposit_for_rejects_non_positive_amount() {
 #[test]
 fn deposit_for_requires_the_payer_to_authorize() {
     let h = setup();
-    let from = funded_user(&h, 10_000);
-    let user = Address::generate(&h.env);
+    let (from, user) = operator_for(&h, 10_000);
 
     h.env.mock_auths(&[MockAuth {
         address: &user,
@@ -2006,6 +2009,331 @@ fn deposit_for_requires_the_payer_to_authorize() {
     assert_eq!(h.vault.balance(&user, &h.token), 0);
     assert_eq!(h.token_client.balance(&from), 10_000);
     assert_eq!(h.token_client.balance(&h.vault_id), 0);
+}
+
+// ---- #431: delegated deposit authority -------------------------------------
+
+#[test]
+fn deposit_for_auth_tree_is_exactly_the_operator() {
+    let h = setup();
+    let (operator, subscriber) = operator_for(&h, 10_000);
+
+    h.vault
+        .deposit_for(&operator, &subscriber, &h.token, &1_000);
+
+    let auths = h.env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, operator);
+    assert_eq!(
+        auths[0].1.function,
+        AuthorizedFunction::Contract((
+            h.vault_id.clone(),
+            Symbol::new(&h.env, "deposit_for"),
+            (
+                operator.clone(),
+                subscriber.clone(),
+                h.token.clone(),
+                1_000i128
+            )
+                .into_val(&h.env),
+        ))
+    );
+}
+
+#[test]
+fn deposit_for_without_a_designated_operator_is_rejected() {
+    let h = setup();
+    let payer = funded_user(&h, 10_000);
+    let subscriber = Address::generate(&h.env);
+
+    assert_eq!(h.vault.operator(&subscriber), None);
+    assert_eq!(
+        h.vault
+            .try_deposit_for(&payer, &subscriber, &h.token, &1_000),
+        Err(Ok(Error::NotOperator))
+    );
+    assert_eq!(h.vault.balance(&subscriber, &h.token), 0);
+    assert_eq!(h.token_client.balance(&payer), 10_000);
+}
+
+#[test]
+fn operator_is_per_subscriber_not_global() {
+    let h = setup();
+    let (operator, alice) = operator_for(&h, 10_000);
+    let bob = Address::generate(&h.env);
+
+    // Alice's operator has no authority over Bob's vault...
+    assert_eq!(
+        h.vault.try_deposit_for(&operator, &bob, &h.token, &1_000),
+        Err(Ok(Error::NotOperator))
+    );
+    // ...until Bob designates it too.
+    h.vault.set_operator(&bob, &Some(operator.clone()));
+    h.vault.deposit_for(&operator, &bob, &h.token, &1_000);
+    h.vault.deposit_for(&operator, &alice, &h.token, &2_000);
+
+    assert_eq!(h.vault.balance(&alice, &h.token), 2_000);
+    assert_eq!(h.vault.balance(&bob, &h.token), 1_000);
+    assert_eq!(h.vault.operator(&alice), Some(operator.clone()));
+    assert_eq!(h.vault.operator(&bob), Some(operator));
+}
+
+#[test]
+fn replacing_or_removing_the_operator_revokes_the_old_one() {
+    let h = setup();
+    let (old, subscriber) = operator_for(&h, 10_000);
+    let new = funded_user(&h, 10_000);
+
+    h.vault.set_operator(&subscriber, &Some(new.clone()));
+    assert_eq!(h.vault.operator(&subscriber), Some(new.clone()));
+    assert_eq!(
+        h.vault.try_deposit_for(&old, &subscriber, &h.token, &1_000),
+        Err(Ok(Error::NotOperator))
+    );
+    h.vault.deposit_for(&new, &subscriber, &h.token, &1_000);
+
+    h.vault.set_operator(&subscriber, &None);
+    assert_eq!(h.vault.operator(&subscriber), None);
+    assert_eq!(
+        h.vault.try_deposit_for(&new, &subscriber, &h.token, &1_000),
+        Err(Ok(Error::NotOperator))
+    );
+    assert_eq!(h.vault.balance(&subscriber, &h.token), 1_000);
+}
+
+#[test]
+fn set_operator_emits_operator_set() {
+    let h = setup();
+    let subscriber = Address::generate(&h.env);
+    let operator = Address::generate(&h.env);
+
+    h.vault.set_operator(&subscriber, &Some(operator.clone()));
+
+    let last = h.env.events().all().events().last().cloned().unwrap();
+    let ContractEventBody::V0(body) = &last.body;
+    let ScVal::Symbol(ScSymbol(name)) = &body.topics[0] else {
+        panic!("topic 0 is not a symbol");
+    };
+    assert_eq!(name.to_utf8_string_lossy(), "operator_set");
+    assert_eq!(body.topics[1], ScVal::from(subscriber));
+}
+
+#[test]
+fn set_operator_requires_the_subscriber_to_authorize() {
+    let h = setup();
+    let subscriber = Address::generate(&h.env);
+    let operator = funded_user(&h, 10_000);
+
+    // The would-be operator cannot appoint itself.
+    h.env.mock_auths(&[MockAuth {
+        address: &operator,
+        invoke: &MockAuthInvoke {
+            contract: &h.vault.address,
+            fn_name: "set_operator",
+            args: (&subscriber, &Some(operator.clone())).into_val(&h.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(h
+        .vault
+        .try_set_operator(&subscriber, &Some(operator.clone()))
+        .is_err());
+    assert_eq!(h.vault.operator(&subscriber), None);
+}
+
+#[test]
+fn set_operator_rejects_the_subscriber_itself_and_the_vault() {
+    let h = setup();
+    let subscriber = Address::generate(&h.env);
+
+    assert_eq!(
+        h.vault
+            .try_set_operator(&subscriber, &Some(subscriber.clone())),
+        Err(Ok(Error::InvalidAddress))
+    );
+    assert_eq!(
+        h.vault
+            .try_set_operator(&subscriber, &Some(h.vault_id.clone())),
+        Err(Ok(Error::InvalidAddress))
+    );
+    assert_eq!(h.vault.operator(&subscriber), None);
+}
+
+#[test]
+fn a_stranger_cannot_burn_a_subscribers_operation_budget() {
+    let h = setup();
+    let subscriber = funded_user(&h, 10_000);
+    let stranger = funded_user(&h, 10_000);
+
+    // Dust deposits from an undesignated account are rejected before the
+    // (subscriber, token) operation window is touched...
+    for _ in 0..MAX_VAULT_OPERATIONS_PER_WINDOW {
+        assert_eq!(
+            h.vault
+                .try_deposit_for(&stranger, &subscriber, &h.token, &1),
+            Err(Ok(Error::NotOperator))
+        );
+    }
+    // ...so the subscriber's own deposit still goes through.
+    h.vault.deposit(&subscriber, &h.token, &1_000);
+    assert_eq!(h.vault.balance(&subscriber, &h.token), 1_000);
+}
+
+// ---- #432: minimum balance enforcement after withdrawal --------------------
+
+#[test]
+fn min_balance_defaults_to_zero_and_withdraw_can_empty_the_vault() {
+    let h = setup();
+    let user = funded_user(&h, 10_000);
+    h.vault.deposit(&user, &h.token, &4_000);
+
+    assert_eq!(h.vault.min_balance(), 0);
+    h.vault.withdraw(&user, &h.token, &4_000);
+    assert_eq!(h.vault.balance(&user, &h.token), 0);
+}
+
+#[test]
+fn set_min_balance_stores_the_minimum_and_emits_an_event() {
+    let h = setup();
+    let admin = h.vault.admin();
+
+    h.vault.set_min_balance(&admin, &1_000);
+
+    // The test host keeps only the latest invocation's events, so read them
+    // before calling the getter.
+    let last = h.env.events().all().events().last().cloned().unwrap();
+    let ContractEventBody::V0(body) = &last.body;
+    let ScVal::Symbol(ScSymbol(name)) = &body.topics[0] else {
+        panic!("topic 0 is not a symbol");
+    };
+    assert_eq!(name.to_utf8_string_lossy(), "min_balance_set");
+    assert_eq!(body.topics[1], ScVal::from(admin.clone()));
+    assert_eq!(last_event_i128(&h, "min"), Some(1_000));
+    assert_eq!(h.vault.min_balance(), 1_000);
+
+    // Setting it back to zero restores the historical behaviour.
+    h.vault.set_min_balance(&admin, &0);
+    assert_eq!(h.vault.min_balance(), 0);
+}
+
+#[test]
+fn withdraw_below_the_minimum_is_rejected() {
+    let h = setup();
+    let user = funded_user(&h, 10_000);
+    h.vault.deposit(&user, &h.token, &4_000);
+    h.vault.set_min_balance(&h.vault.admin(), &1_000);
+
+    assert_eq!(
+        h.vault.try_withdraw(&user, &h.token, &3_001),
+        Err(Ok(Error::BelowMinBalance))
+    );
+    assert_eq!(
+        h.vault.try_withdraw(&user, &h.token, &4_000),
+        Err(Ok(Error::BelowMinBalance))
+    );
+    // Nothing moved.
+    assert_eq!(h.vault.balance(&user, &h.token), 4_000);
+    assert_eq!(h.token_client.balance(&user), 6_000);
+
+    // Withdrawing down to exactly the minimum is allowed.
+    h.vault.withdraw(&user, &h.token, &3_000);
+    assert_eq!(h.vault.balance(&user, &h.token), 1_000);
+    assert_eq!(
+        h.vault.try_withdraw(&user, &h.token, &1),
+        Err(Ok(Error::BelowMinBalance))
+    );
+}
+
+#[test]
+fn withdraw_to_respects_the_minimum() {
+    let h = setup();
+    let user = funded_user(&h, 10_000);
+    let to = Address::generate(&h.env);
+    h.vault.deposit(&user, &h.token, &4_000);
+    h.vault.set_min_balance(&h.vault.admin(), &1_000);
+
+    assert_eq!(
+        h.vault.try_withdraw_to(&user, &h.token, &to, &3_500),
+        Err(Ok(Error::BelowMinBalance))
+    );
+    h.vault.withdraw_to(&user, &h.token, &to, &3_000);
+    assert_eq!(h.token_client.balance(&to), 3_000);
+    assert_eq!(h.vault.balance(&user, &h.token), 1_000);
+}
+
+#[test]
+fn a_rejected_withdrawal_does_not_spend_the_operation_budget() {
+    let h = setup();
+    let user = funded_user(&h, 10_000);
+    h.vault.deposit(&user, &h.token, &4_000);
+    h.vault.set_min_balance(&h.vault.admin(), &1_000);
+
+    for _ in 0..MAX_VAULT_OPERATIONS_PER_WINDOW {
+        assert_eq!(
+            h.vault.try_withdraw(&user, &h.token, &3_500),
+            Err(Ok(Error::BelowMinBalance))
+        );
+    }
+    // The deposit used one operation; the failed withdrawals used none.
+    h.vault.withdraw(&user, &h.token, &3_000);
+}
+
+#[test]
+fn withdraw_all_remains_the_full_exit_under_a_minimum() {
+    let h = setup();
+    let user = funded_user(&h, 10_000);
+    h.vault.deposit(&user, &h.token, &4_000);
+    h.vault.set_min_balance(&h.vault.admin(), &1_000);
+
+    assert_eq!(h.vault.withdraw_all(&user, &h.token), 4_000);
+    assert_eq!(h.vault.balance(&user, &h.token), 0);
+    assert_eq!(h.token_client.balance(&user), 10_000);
+}
+
+#[test]
+fn the_minimum_does_not_block_debits() {
+    let h = setup();
+    let user = funded_user(&h, 10_000);
+    let merchant = Address::generate(&h.env);
+    h.vault.deposit(&user, &h.token, &1_500);
+    h.vault.set_min_balance(&h.vault.admin(), &1_000);
+
+    // Charges are what the minimum is there to fund: they may use it.
+    h.vault.debit(&user, &h.token, &merchant, &1_500);
+    assert_eq!(h.vault.balance(&user, &h.token), 0);
+}
+
+#[test]
+fn set_min_balance_rejects_a_non_admin() {
+    let h = setup();
+    let intruder = Address::generate(&h.env);
+
+    assert_eq!(
+        h.vault.try_set_min_balance(&intruder, &1_000),
+        Err(Ok(Error::NotAdmin))
+    );
+    assert_eq!(h.vault.min_balance(), 0);
+}
+
+#[test]
+fn set_min_balance_requires_admin_auth() {
+    let h = setup();
+    let admin = h.vault.admin();
+    // Drop the blanket mock: naming the admin is not enough without its
+    // signature.
+    h.env.set_auths(&[]);
+    assert!(h.vault.try_set_min_balance(&admin, &1_000).is_err());
+    assert_eq!(h.vault.min_balance(), 0);
+}
+
+#[test]
+fn set_min_balance_rejects_a_negative_minimum() {
+    let h = setup();
+    assert_eq!(
+        h.vault.try_set_min_balance(&h.vault.admin(), &-1),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(h.vault.min_balance(), 0);
 }
 
 #[test]
@@ -3056,6 +3384,7 @@ fn deposit_overflow_is_a_typed_error() {
         h.vault.try_deposit(&user, &h.token, &2),
         Err(Ok(Error::AmountOverflow))
     );
+    h.vault.set_operator(&user, &Some(payer.clone()));
     assert_eq!(
         h.vault.try_deposit_for(&payer, &user, &h.token, &2),
         Err(Ok(Error::AmountOverflow))
@@ -3333,7 +3662,9 @@ fn the_vault_read_only_check_catches_a_state_change() {
     assert_read_only(&h.env, "withdraw", || h.vault.withdraw(&user, &h.token, &1));
 }
 
-// ---- #289: deposit_for by an unrelated account credits the right subscriber ----
+// ---- #289: deposit_for by an operator credits the right subscriber ----
+// Since #431 the payer must be the subscriber's designated operator; the
+// payer otherwise has no relationship to the subscriber.
 
 /// Read an i128 field out of the data map of the last emitted event.
 fn last_event_i128(h: &Harness, field: &str) -> Option<i128> {
@@ -3355,7 +3686,7 @@ fn last_event_i128(h: &Harness, field: &str) -> Option<i128> {
 }
 
 #[test]
-fn deposit_for_by_unrelated_account_credits_only_the_intended_subscriber() {
+fn deposit_for_by_designated_operator_credits_only_the_intended_subscriber() {
     let h = setup();
     // The subscriber already holds a balance of their own; a bystander too.
     let subscriber = funded_user(&h, 1_000);
@@ -3363,8 +3694,9 @@ fn deposit_for_by_unrelated_account_credits_only_the_intended_subscriber() {
     h.vault.deposit(&subscriber, &h.token, &1_000);
     h.vault.deposit(&bystander, &h.token, &1_000);
 
-    // An account with no relationship to either funds the subscriber.
+    // The subscriber's designated operator funds them.
     let stranger = funded_user(&h, 5_000);
+    h.vault.set_operator(&subscriber, &Some(stranger.clone()));
     h.vault
         .deposit_for(&stranger, &subscriber, &h.token, &2_000);
 
@@ -3374,7 +3706,7 @@ fn deposit_for_by_unrelated_account_credits_only_the_intended_subscriber() {
     let ScVal::Symbol(ScSymbol(name)) = &body.topics[0] else {
         panic!("topic 0 is not a symbol");
     };
-    assert_eq!(name.to_utf8_string_lossy(), "deposit_for");
+    assert_eq!(name.to_utf8_string_lossy(), "delegated_deposit");
     assert_eq!(body.topics[1], ScVal::from(stranger.clone()));
     assert_eq!(body.topics[2], ScVal::from(subscriber.clone()));
     assert_eq!(last_event_i128(&h, "amount"), Some(2_000));
@@ -3388,10 +3720,11 @@ fn deposit_for_by_unrelated_account_credits_only_the_intended_subscriber() {
 }
 
 #[test]
-fn deposit_for_by_unrelated_account_respects_the_subscribers_cap() {
+fn deposit_for_by_designated_operator_respects_the_subscribers_cap() {
     let h = setup();
     let subscriber = Address::generate(&h.env);
     let stranger = funded_user(&h, 10_000);
+    h.vault.set_operator(&subscriber, &Some(stranger.clone()));
     h.vault.set_deposit_cap(&subscriber, &h.token, &1_500);
 
     assert_eq!(
@@ -3410,10 +3743,11 @@ fn deposit_for_by_unrelated_account_respects_the_subscribers_cap() {
 }
 
 #[test]
-fn deposit_for_by_unrelated_account_rejects_unlisted_tokens() {
+fn deposit_for_by_designated_operator_rejects_unlisted_tokens() {
     let h = setup();
     let subscriber = Address::generate(&h.env);
     let stranger = funded_user(&h, 10_000);
+    h.vault.set_operator(&subscriber, &Some(stranger.clone()));
     h.vault.set_allowlist_enabled(&true);
 
     assert_eq!(
@@ -3426,10 +3760,11 @@ fn deposit_for_by_unrelated_account_rejects_unlisted_tokens() {
 }
 
 #[test]
-fn deposit_for_by_unfunded_unrelated_account_fails_without_crediting() {
+fn deposit_for_by_unfunded_designated_operator_fails_without_crediting() {
     let h = setup();
     let subscriber = Address::generate(&h.env);
     let stranger = funded_user(&h, 100);
+    h.vault.set_operator(&subscriber, &Some(stranger.clone()));
 
     assert!(h
         .vault
@@ -3444,6 +3779,7 @@ fn deposit_for_signed_by_the_subscriber_instead_of_the_payer_is_rejected() {
     let h = setup();
     let subscriber = Address::generate(&h.env);
     let stranger = funded_user(&h, 10_000);
+    h.vault.set_operator(&subscriber, &Some(stranger.clone()));
     let impostor = Address::generate(&h.env);
 
     h.env.mock_auths(&[MockAuth {

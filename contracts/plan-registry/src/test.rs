@@ -12,18 +12,17 @@ use soroban_sdk::{
 
 /// The plan-registry wasm used as the `upgrade_wasm` target (#158).
 ///
-/// It is a published build, not a rebuild of the working tree, and a new
-/// executable is a blocking finding for the repository's malware scan, so the
-/// fixture only changes when a release ships. Its entrypoints therefore keep
-/// the argument lists they were released with: its `create_plan` stops at
-/// `max_subscribers` (no `retry_window_ledgers`) and it has no `create_plans`.
+/// A release build of this tree, refreshed whenever a stored type changes
+/// (here `Plan` gained `categories`, #434): the upgrade tests read state the
+/// working tree wrote back through the fixture's code, so the two must agree
+/// on every stored layout. Rebuild with `stellar contract build` and copy
+/// `target/wasm32v1-none/release/payflow_plan_registry.wasm`.
 const UPGRADE_WASM: &[u8] = include_bytes!("../testdata/payflow_plan_registry.wasm");
 
-/// `create_plan` as the published upgrade target declares it.
+/// `create_plan` as the upgrade target declares it.
 ///
-/// After the swap the contract runs the fixture's code, so the call has to
-/// carry the thirteen arguments that build was compiled with rather than the
-/// fourteen of the working tree.
+/// After the swap the contract runs the fixture's code, so the call is made
+/// by name with the fixture's fourteen arguments.
 fn create_plan_on_upgrade_target(
     env: &Env,
     contract: &Address,
@@ -48,6 +47,7 @@ fn create_plan_on_upgrade_target(
         0_u32.into_val(env),
         Option::<Address>::None.into_val(env),
         0_u32.into_val(env),
+        Option::<u32>::None.into_val(env),
     ];
     env.invoke_contract(contract, &Symbol::new(env, "create_plan"), args)
 }
@@ -81,6 +81,7 @@ fn batch_plan(env: &Env, token: &Address, amount: i128, name: &str) -> PlanParam
         description: String::from_str(env, ""),
         keeper_bps: 0,
         category: Symbol::new(env, ""),
+        categories: Vec::new(env),
         terms_uri: String::from_str(env, ""),
         available_until: 0,
         referral_bps: 0,
@@ -4500,6 +4501,10 @@ fn every_registry_view_leaves_storage_events_and_auth_untouched() {
     });
     assert_read_only(env, "token_plan_count", || c.token_plan_count(&token));
     assert_read_only(env, "token_plans", || c.token_plans(&token, &0, &10));
+    assert_read_only(env, "list_plans", || c.list_plans(&0, &10, &None));
+    assert_read_only(env, "list_plans (category)", || {
+        c.list_plans(&0, &10, &Some(String::from_str(env, "saas")))
+    });
     for id in ids {
         assert_read_only(env, "get_plan", || c.get_plan(&id));
         assert_read_only(env, "plan_paused", || c.plan_paused(&id));
@@ -5845,4 +5850,395 @@ fn plan_listings_paginate_exactly_once_under_concurrent_creates() {
             .len(),
         0
     );
+}
+
+// ---------------------------------------------------------------------------
+// Plan categories / taxonomy (#434)
+// ---------------------------------------------------------------------------
+
+fn tags(env: &Env, values: &[&str]) -> Vec<String> {
+    let mut out = Vec::new(env);
+    for v in values {
+        out.push_back(String::from_str(env, v));
+    }
+    out
+}
+
+/// Names of the events emitted since `before`, in order.
+fn event_names_since(env: &Env, before: usize) -> std::vec::Vec<std::string::String> {
+    let mut names = std::vec::Vec::new();
+    for event in env.events().all().events().iter().skip(before) {
+        let ContractEventBody::V0(body) = &event.body;
+        let ScVal::Symbol(ScSymbol(name)) = &body.topics[0] else {
+            panic!("topic 0 is not a symbol");
+        };
+        names.push(name.to_utf8_string_lossy());
+    }
+    names
+}
+
+#[test]
+fn a_new_plan_has_no_categories() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    assert!(client.get_plan(&id).categories.is_empty());
+}
+
+#[test]
+fn set_plan_categories_stores_the_tags_and_emits_an_event() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+    let wanted = tags(&env, &["saas", "media", "b2b-tools"]);
+
+    client.set_plan_categories(&merchant, &id, &wanted);
+
+    assert_eq!(event_names_since(&env, 0), std::vec!["plan_categories_set"]);
+    let last = env.events().all().events().last().cloned().unwrap();
+    let ContractEventBody::V0(body) = &last.body;
+    assert_eq!(body.topics[1], ScVal::from(merchant.clone()));
+    assert_eq!(body.topics[2], ScVal::U64(id));
+    assert_eq!(client.get_plan(&id).categories, wanted);
+}
+
+#[test]
+fn set_plan_categories_replaces_and_clears_the_tags() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    client.set_plan_categories(&merchant, &id, &tags(&env, &["saas", "media"]));
+    client.set_plan_categories(&merchant, &id, &tags(&env, &["services"]));
+    assert_eq!(client.get_plan(&id).categories, tags(&env, &["services"]));
+
+    client.set_plan_categories(&merchant, &id, &Vec::new(&env));
+    assert!(client.get_plan(&id).categories.is_empty());
+}
+
+#[test]
+fn categories_accept_the_documented_limits() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+    let longest = "a-123456789-123456789-123456789z";
+    assert_eq!(longest.len(), MAX_CATEGORY_LEN as usize);
+    let five = tags(&env, &["saas", "Media", "services-2", "x", longest]);
+    assert_eq!(five.len(), MAX_CATEGORIES);
+
+    client.set_plan_categories(&merchant, &id, &five);
+    assert_eq!(client.get_plan(&id).categories, five);
+}
+
+#[test]
+fn more_than_five_categories_are_rejected() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    assert_eq!(
+        client.try_set_plan_categories(
+            &merchant,
+            &id,
+            &tags(&env, &["a", "b", "c", "d", "e", "f"])
+        ),
+        Err(Ok(Error::TooManyCategories))
+    );
+    assert!(client.get_plan(&id).categories.is_empty());
+}
+
+#[test]
+fn malformed_categories_are_rejected() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+    let too_long = "a-123456789-123456789-123456789-z";
+    assert_eq!(too_long.len(), MAX_CATEGORY_LEN as usize + 1);
+
+    for bad in [
+        std::vec![""],
+        std::vec![too_long],
+        std::vec!["saas!"],
+        std::vec!["media tv"],
+        std::vec!["under_score"],
+        std::vec!["caf\u{e9}"],
+        std::vec!["saas", "saas"],
+    ] {
+        assert_eq!(
+            client.try_set_plan_categories(&merchant, &id, &tags(&env, &bad)),
+            Err(Ok(Error::InvalidCategory)),
+            "{bad:?} should be rejected"
+        );
+    }
+    assert!(client.get_plan(&id).categories.is_empty());
+}
+
+#[test]
+fn only_the_plan_owner_can_set_categories() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let other = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    assert_eq!(
+        client.try_set_plan_categories(&other, &id, &tags(&env, &["saas"])),
+        Err(Ok(Error::NotPlanOwner))
+    );
+    assert_eq!(
+        client.try_set_plan_categories(&merchant, &999, &tags(&env, &["saas"])),
+        Err(Ok(Error::PlanNotFound))
+    );
+    assert!(client.get_plan(&id).categories.is_empty());
+}
+
+#[test]
+fn set_plan_categories_requires_merchant_auth() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    env.set_auths(&[]);
+    assert!(client
+        .try_set_plan_categories(&merchant, &id, &tags(&env, &["saas"]))
+        .is_err());
+    env.mock_all_auths();
+    assert!(client.get_plan(&id).categories.is_empty());
+}
+
+#[test]
+fn create_plans_publishes_and_validates_categories() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let mut tagged = batch_plan(&env, &token, 1_000, "Tagged");
+    tagged.categories = tags(&env, &["saas", "media"]);
+    let untagged = batch_plan(&env, &token, 2_000, "Untagged");
+
+    let ids = client.create_plans(&merchant, &soroban_sdk::vec![&env, tagged, untagged]);
+    // A tag announcement follows the tagged plan's creation only.
+    assert_eq!(
+        event_names_since(&env, 0),
+        std::vec![
+            "plan_created",
+            "plan_categories_set",
+            "plan_created",
+            "plans_created"
+        ]
+    );
+    assert_eq!(
+        client.get_plan(&ids.get(0).unwrap()).categories,
+        tags(&env, &["saas", "media"])
+    );
+    assert!(client.get_plan(&ids.get(1).unwrap()).categories.is_empty());
+
+    // One malformed tag rejects the whole batch.
+    let mut bad = batch_plan(&env, &token, 1_000, "Bad");
+    bad.categories = tags(&env, &["no spaces"]);
+    let good = batch_plan(&env, &token, 1_000, "Good");
+    let next = client.next_plan_id();
+    assert_eq!(
+        client.try_create_plans(&merchant, &soroban_sdk::vec![&env, good, bad]),
+        Err(Ok(Error::InvalidCategory))
+    );
+    assert_eq!(client.next_plan_id(), next);
+}
+
+/// Six plans: 1 saas, 2 media, 3 saas+media, 4 untagged, 5 services, 6 saas.
+fn tagged_catalogue() -> (Env, PlanRegistryClient<'static>, Address) {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let layout: [&[&str]; 6] = [
+        &["saas"],
+        &["media"],
+        &["saas", "media"],
+        &[],
+        &["services"],
+        &["saas"],
+    ];
+    for t in layout {
+        let id = create_test_plan(&env, &client, &merchant, &token);
+        if !t.is_empty() {
+            client.set_plan_categories(&merchant, &id, &tags(&env, t));
+        }
+    }
+    (env, client, merchant)
+}
+
+fn listed_ids(rows: &Vec<PlanListing>) -> std::vec::Vec<u64> {
+    rows.iter().map(|row| row.id).collect()
+}
+
+#[test]
+fn list_plans_without_a_filter_lists_every_plan() {
+    let (_env, client, _) = tagged_catalogue();
+
+    let rows = client.list_plans(&0, &50, &None);
+    assert_eq!(listed_ids(&rows), std::vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(rows.get(2).unwrap().categories.len(), 2);
+}
+
+#[test]
+fn list_plans_filters_by_category() {
+    let (env, client, _) = tagged_catalogue();
+    let only = |c: &str| listed_ids(&client.list_plans(&1, &50, &Some(String::from_str(&env, c))));
+
+    assert_eq!(only("saas"), std::vec![1, 3, 6]);
+    assert_eq!(only("media"), std::vec![2, 3]);
+    assert_eq!(only("services"), std::vec![5]);
+    // Matching is exact and case-sensitive.
+    assert!(only("SaaS").is_empty());
+    assert!(only("saa").is_empty());
+    assert!(only("unknown").is_empty());
+}
+
+#[test]
+fn list_plans_pages_over_a_window_of_plan_ids() {
+    let (env, client, _) = tagged_catalogue();
+    let saas = Some(String::from_str(&env, "saas"));
+
+    // Window [1, 4) holds plans 1-3, of which 1 and 3 are saas.
+    assert_eq!(
+        listed_ids(&client.list_plans(&1, &3, &saas)),
+        std::vec![1, 3]
+    );
+    // Window [4, 7) holds plans 4-6, of which 6 is saas.
+    assert_eq!(listed_ids(&client.list_plans(&4, &3, &saas)), std::vec![6]);
+    // A window with no match is an empty page, not the end of the catalogue.
+    assert!(client.list_plans(&4, &1, &saas).is_empty());
+    // Past the newest plan there is nothing.
+    assert!(client.list_plans(&7, &50, &None).is_empty());
+    assert!(client.list_plans(&u64::MAX, &50, &None).is_empty());
+    // A zero limit scans nothing.
+    assert!(client.list_plans(&1, &0, &None).is_empty());
+}
+
+#[test]
+fn list_plans_reads_at_most_one_page_of_plans() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    for _ in 0..(MAX_PAGE + 5) {
+        create_test_plan(&env, &client, &merchant, &token);
+    }
+
+    let rows = client.list_plans(&1, &u32::MAX, &None);
+    assert_eq!(rows.len(), MAX_PAGE);
+    assert_eq!(rows.get(0).unwrap().id, 1);
+    assert_eq!(rows.get(MAX_PAGE - 1).unwrap().id, u64::from(MAX_PAGE));
+    let rest = client.list_plans(&(u64::from(MAX_PAGE) + 1), &u32::MAX, &None);
+    assert_eq!(rest.len(), 5);
+}
+
+#[test]
+fn list_plans_includes_inactive_plans_with_their_flag() {
+    let (env, client, merchant) = tagged_catalogue();
+    client.set_plan_active(&merchant, &1, &false);
+
+    let rows = client.list_plans(&1, &50, &Some(String::from_str(&env, "saas")));
+    assert_eq!(listed_ids(&rows), std::vec![1, 3, 6]);
+    assert!(!rows.get(0).unwrap().active);
+    assert!(rows.get(1).unwrap().active);
+}
+
+// ---------------------------------------------------------------------------
+// Pre-charge notice window (#437)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pre_charge_notice_defaults_to_off() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 0);
+    assert_eq!(
+        client.try_pre_charge_notice_ledgers(&999),
+        Err(Ok(Error::PlanNotFound))
+    );
+}
+
+#[test]
+fn set_plan_pre_charge_notice_stores_the_window_and_emits_an_event() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    client.set_plan_pre_charge_notice(&merchant, &id, &17_280);
+    assert_eq!(
+        event_names_since(&env, 0),
+        std::vec!["plan_pre_charge_notice_set"]
+    );
+    assert_eq!(
+        event_field_u32(&env, "pre_charge_notice_ledgers"),
+        Some(17_280)
+    );
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 17_280);
+
+    // Zero turns notices off again.
+    client.set_plan_pre_charge_notice(&merchant, &id, &0);
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 0);
+}
+
+#[test]
+fn pre_charge_notice_is_capped() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    client.set_plan_pre_charge_notice(&merchant, &id, &MAX_PRE_CHARGE_NOTICE_LEDGERS);
+    assert_eq!(
+        client.try_set_plan_pre_charge_notice(&merchant, &id, &(MAX_PRE_CHARGE_NOTICE_LEDGERS + 1)),
+        Err(Ok(Error::PreChargeNoticeTooLong))
+    );
+    assert_eq!(
+        client.pre_charge_notice_ledgers(&id),
+        MAX_PRE_CHARGE_NOTICE_LEDGERS
+    );
+}
+
+#[test]
+fn only_the_plan_owner_can_set_the_pre_charge_notice() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let other = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    assert_eq!(
+        client.try_set_plan_pre_charge_notice(&other, &id, &100),
+        Err(Ok(Error::NotPlanOwner))
+    );
+    assert_eq!(
+        client.try_set_plan_pre_charge_notice(&merchant, &999, &100),
+        Err(Ok(Error::PlanNotFound))
+    );
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 0);
+}
+
+#[test]
+fn set_plan_pre_charge_notice_requires_merchant_auth() {
+    let (env, client, _) = setup();
+    let merchant = Address::generate(&env);
+    let token = Address::generate(&env);
+    let id = create_test_plan(&env, &client, &merchant, &token);
+
+    env.set_auths(&[]);
+    assert!(client
+        .try_set_plan_pre_charge_notice(&merchant, &id, &100)
+        .is_err());
+    env.mock_all_auths();
+    assert_eq!(client.pre_charge_notice_ledgers(&id), 0);
 }

@@ -9,7 +9,6 @@ export const Error = {
    */
   1001 : { message: "AlreadyInitialized" },
   /**
-   * The contract has not been initialized with an admin and counter.
    * The contract or its subscription address has not been initialized.
    */
   1002 : { message: "NotInitialized" },
@@ -58,8 +57,6 @@ export const Error = {
    */
   1013 : { message: "SelfSuccessor" },
   /**
-   * The replacement plan is denominated in a different token than the plan
-   * it replaces, so the pointer would be meaningless.
    * The replacement plan has no accepted token in common with the plan it
    * replaces, so a subscriber cannot carry its mandate token to it.
    */
@@ -102,7 +99,6 @@ export const Error = {
   /**
    * `create_plans` was given more plans than `MAX_BATCH_PLANS`.
    */
-  1023 : { message: "BatchTooLarge" }
   1023 : { message: "BatchTooLarge" },
   /**
    * The next plan ID cannot be represented: the counter is at `u64::MAX`,
@@ -110,13 +106,43 @@ export const Error = {
    */
   1024 : { message: "PlanIdOverflow" },
   /**
+   * `accept_admin` was called with no pending admin handover, or after the
+   * proposal was already accepted (#238).
+   */
+  1025 : { message: "PendingAdminNotFound" },
+  /**
+   * The address accepting the admin role is not the one the current admin
+   * proposed in `propose_admin` (#238).
+   */
+  1026 : { message: "NotPendingAdmin" },
+  /**
+   * A configured token address is zero/burn or otherwise invalid (#235).
+   */
+  1027 : { message: "InvalidAddress" },
+  /**
    * The plan token address is a reserved Payflow contract address.
    */
-  1025 : { message: "InvalidToken" }
+  1028 : { message: "InvalidToken" },
+  /**
    * `create_plan` was given no accepted tokens or listed a token more than
    * once.
    */
-  1025 : { message: "InvalidAcceptedTokens" }
+  1029 : { message: "InvalidAcceptedTokens" },
+  /**
+   * A plan was given more than `MAX_CATEGORIES` category tags (#434).
+   */
+  1030 : { message: "TooManyCategories" },
+  /**
+   * A category tag is empty, longer than `MAX_CATEGORY_LEN` bytes,
+   * contains a character other than an ASCII letter, digit or hyphen, or
+   * appears twice on the same plan (#434).
+   */
+  1031 : { message: "InvalidCategory" },
+  /**
+   * `set_plan_pre_charge_notice` was given more than
+   * `MAX_PRE_CHARGE_NOTICE_LEDGERS` (#437).
+   */
+  1032 : { message: "PreChargeNoticeTooLong" }
 }
 
 /**
@@ -160,6 +186,11 @@ export interface PlanParams {
    */
   available_until: bigint;
   /**
+   * Taxonomy tags (#434): at most `MAX_CATEGORIES`, each 1 to
+   * `MAX_CATEGORY_LEN` bytes of ASCII letters, digits and hyphens.
+   */
+  categories: Array<string>;
+  /**
    * Discovery category; may be empty.
    */
   category: string;
@@ -195,18 +226,15 @@ export interface PlanParams {
    */
   referral_bps: number;
   /**
+   * Ledgers after a charge falls due during which a failed charge may be
+   * retried before the mandate is marked failed (#343). `None` disables the
+   * window. Frozen into each new mandate at sign-up.
+   */
+  retry_window_ledgers: number | null;
+  /**
    * Link to the plan's terms, at most `MAX_TERMS_LEN` bytes.
    */
   terms_uri: string;
-  /**
-   * Token contract address this plan is denominated in.
-   */
-  token: string;
-}
-
-/**
- * One row of a plan listing (#288). Carries the settlement `token` alongside
- * the price so a catalogue mixing tokens is unambiguous without a follow-up
 }
 
 /**
@@ -228,6 +256,10 @@ export interface PlanListing {
    */
   amount: bigint;
   /**
+   * Taxonomy tags the merchant attached to the plan (#434).
+   */
+  categories: Array<string>;
+  /**
    * Plan id.
    */
   id: bigint;
@@ -243,10 +275,6 @@ export interface PlanListing {
    * Billing period in seconds.
    */
   period: bigint;
-  /**
-   * Settlement token contract the plan is priced and charged in.
-   */
-  token: string;
 }
 
 /**
@@ -282,9 +310,6 @@ export interface PlanCreatedEvent {
      */
     plan_id: bigint;
     /**
-     * Token contract address this plan is denominated in.
-     */
-    token?: string;
      * SEP-41 token contract addresses accepted by the plan.
      */
     accepted_tokens?: Array<string>;
@@ -337,6 +362,11 @@ export interface PlanCreatedEvent {
      * so indexers need no follow-up contract read.
      */
     max_subscribers?: number;
+    /**
+     * Ledgers after a charge falls due during which a failure may be retried
+     * before it is flagged (#343). `None` means the plan has no retry window.
+     */
+    retry_window_ledgers?: number | null;
   };
 }
 
@@ -440,6 +470,29 @@ export interface PlanSuccessorSetEvent {
 }
 
 /**
+ * Emitted when a merchant sets or replaces a plan's category tags (#434),
+ * including when a batch-created plan is published with tags. An empty
+ * `categories` means the tags were cleared.
+ */
+export interface PlanCategoriesSetEvent {
+  name: "PlanCategoriesSet";
+  data: {
+    /**
+     * Merchant that owns the plan.
+     */
+    merchant: string;
+    /**
+     * Plan whose tags changed.
+     */
+    plan_id: bigint;
+    /**
+     * The plan's complete new tag list.
+     */
+    categories?: Array<string>;
+  };
+}
+
+/**
  * Emitted when a merchant activates or deactivates a plan.
  */
 export interface PlanStatusChangedEvent {
@@ -496,6 +549,28 @@ export interface PlanOwnershipProposedEvent {
 }
 
 /**
+ * Emitted when a merchant changes how many ledgers before a charge falls due
+ * subscribers on the plan may be notified (#437). 0 turns notices off.
+ */
+export interface PlanPreChargeNoticeSetEvent {
+  name: "PlanPreChargeNoticeSet";
+  data: {
+    /**
+     * Merchant that owns the plan.
+     */
+    merchant: string;
+    /**
+     * Plan whose notice window changed.
+     */
+    plan_id: bigint;
+    /**
+     * New notice window in ledgers (about 5 seconds each).
+     */
+    pre_charge_notice_ledgers?: number;
+  };
+}
+
+/**
  * Emitted when a merchant pauses or resumes charging for one plan (#315).
  * Every mandate against the plan is affected; the plan itself stays active and
  * keeps accepting new subscribers.
@@ -519,10 +594,6 @@ export interface PlanChargesPausedChangedEvent {
 }
 
 /**
- * A merchant-published charge template. A `Plan` is immutable except for its
- * `active` flag and its `successor_id` pointer: changing price, period or
- * keeper tip requires publishing a new plan so existing mandates can never be
- * repriced under a subscriber.
  * Emitted when a plan's minimum commitment is changed.
  */
 export interface PlanMinimumCommitmentSetEvent {
@@ -539,9 +610,6 @@ export interface PlanMinimumCommitmentSetEvent {
  * changing price, period or keeper tip requires publishing a new plan so
  * existing mandates can never be repriced under a subscriber. The merchant
  * may rename the plan or update its `active` flag and `successor_id`.
- */
-export interface Plan {
-  /**
  */
 export interface Plan {
   /**
@@ -565,6 +633,14 @@ export interface Plan {
    * subscription contract enforces the cutoff in `subscribe`.
    */
   available_until: bigint;
+  /**
+   * Merchant-chosen taxonomy tags such as `saas`, `media` or
+   * `services` (#434). At most `MAX_CATEGORIES` entries, each 1 to
+   * `MAX_CATEGORY_LEN` bytes of ASCII letters, digits and hyphens, no
+   * duplicates. Unlike `category` these are metadata, not frozen
+   * terms: the merchant may retag a plan with `set_plan_categories`.
+   */
+  categories: Array<string>;
   /**
    * Merchant-selected discovery category, so subscribers can browse
    * plans by what they are for. Soroban symbols are short and limited to
@@ -619,6 +695,13 @@ export interface Plan {
    */
   referral_bps: number;
   /**
+   * Number of ledgers after a charge falls due during which a failed
+   * charge may be retried before the mandate is marked failed (#343).
+   * Frozen into each mandate at sign-up. `None` keeps the historical
+   * behaviour: a failure can be flagged as soon as the charge is due.
+   */
+  retry_window_ledgers: number | null;
+  /**
    * The plan that replaces this one, if the merchant retired it. Set by
    * `set_successor` and read through `get_plan`, so apps can point a
    * subscriber at the replacement without a second lookup. 0 means the plan
@@ -633,12 +716,34 @@ export interface Plan {
    * profile URL: the contract does not verify it.
    */
   terms_uri: string;
+}
+
+/**
+ * The slice of a plan that settling a charge needs, returned by the
+ * registry's `plan_charge_terms` in one call. `charge` used to make two
+ * registry calls per settlement (`plan_charges_paused`, then `get_plan`
+ * for the committed-revenue refresh), and each one loaded the whole
+ * `Plan` entry. `merchant` is read live, not cached by the caller,
+ * because a plan-ownership transfer changes it.
+ */
+export interface PlanChargeTerms {
   /**
-   * SEP-41 token this plan is denominated in.
+   * Whether the merchant has paused charging for the plan (#315).
+   */
+  charges_paused: boolean;
+  /**
+   * Current owner of the plan.
+   */
+  merchant: string;
+  /**
+   * Billing period in seconds.
+   */
+  period: bigint;
+  /**
+   * SEP-41 token the plan is denominated in.
    */
   token: string;
 }
-    export type ContractEvent = PlanCreatedEvent | PlanRenamedEvent | PlansCreatedEvent | ProfileUpdatedEvent | PlanTransferredEvent | ContractUpgradedEvent | PlanSuccessorSetEvent | PlanStatusChangedEvent | PlanGracePeriodSetEvent | PlanOwnershipProposedEvent | PlanChargesPausedChangedEvent;
 
 /**
  * Read-only deployment identity and wiring information.
@@ -665,6 +770,5 @@ export interface ContractHealth {
    */
   version: string;
 }
-    export type ContractEvent = PlanCreatedEvent | PlanRenamedEvent | PlansCreatedEvent | ProfileUpdatedEvent | PlanTransferredEvent | ContractUpgradedEvent | PlanSuccessorSetEvent | PlanStatusChangedEvent | PlanGracePeriodSetEvent | PlanOwnershipProposedEvent | PlanChargesPausedChangedEvent | PlanMinimumCommitmentSetEvent;
-}
-    export type ContractEvent = PlanCreatedEvent | PlanRenamedEvent | PlansCreatedEvent | ProfileUpdatedEvent | PlanTransferredEvent | ContractUpgradedEvent | PlanSuccessorSetEvent | PlanStatusChangedEvent | PlanGracePeriodSetEvent | PlanOwnershipProposedEvent | PlanChargesPausedChangedEvent;
+    export type ContractEvent = PlanCreatedEvent | PlanRenamedEvent | PlansCreatedEvent | ProfileUpdatedEvent | PlanTransferredEvent | ContractUpgradedEvent | PlanSuccessorSetEvent | PlanCategoriesSetEvent | PlanStatusChangedEvent | PlanGracePeriodSetEvent | PlanOwnershipProposedEvent | PlanPreChargeNoticeSetEvent | PlanChargesPausedChangedEvent | PlanMinimumCommitmentSetEvent;
+    

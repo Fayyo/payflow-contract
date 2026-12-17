@@ -63,6 +63,8 @@
 //! | `is_due` | 0 | 0 | 1–2 (Mandate, Plan) | 0 | |
 //! | `quote_charge` | 0 | 0 | 1–3 (Mandate, Plan, retry window) | 0 | |
 //! | `is_in_grace_period` | 0 | 0 | 1–2 (Mandate, MandateGracePeriod) | 0 | |
+//! | `notify_upcoming_charge` | 1 (PlanRegistry) | 0 | 2 (Mandate, ChargeNoticeSent) + registry notice and pause reads | 1 (ChargeNoticeSent) | Permissionless (#437); emits ChargeUpcoming once per cycle |
+//! | `can_notify_upcoming_charge` | 1 (PlanRegistry) | 0 | 2 (Mandate, ChargeNoticeSent) + registry notice and pause reads | 0 | |
 //! | `mandate_grace_period` | 0 | 0 | 2 (Mandate, MandateGracePeriod) | 0 | |
 //! | `mandate_minimum_commitment` | 0 | 0 | 1 (Mandate) | 0 | |
 //! | `due_mandates` | 0 | 0 | ≤100 (index + Mandates) | 0 | Page ≤50 |
@@ -117,11 +119,11 @@ mod test_events;
 
 pub use error::Error;
 pub use events::{
-    Cancelled, ChargeFailed, Charged, CommittedRevenueChanged, ContractUpgraded, DiscountAttached,
-    ExtraChargeCapChanged, ExtraCharged, FeeChanged, MandateCompleted, MandateDeleted,
-    MandateEnded, MandateTransferred, MandateUpdated, MarkedPastDue, MaxChargesChanged,
-    PastDueExpired, PauseChanged, ProtocolPauseChanged, ReferralPaid, Refunded, SeatsChanged,
-    Subscribed, Upgraded, UsageReported,
+    Cancelled, ChargeFailed, ChargeUpcoming, Charged, CommittedRevenueChanged, ContractUpgraded,
+    DiscountAttached, ExtraChargeCapChanged, ExtraCharged, FeeChanged, MandateCompleted,
+    MandateDeleted, MandateEnded, MandateTransferred, MandateUpdated, MarkedPastDue,
+    MaxChargesChanged, PastDueExpired, PauseChanged, ProtocolPauseChanged, ReferralPaid, Refunded,
+    SeatsChanged, Subscribed, Upgraded, UsageReported,
 };
 pub use interfaces::{PlanRegistryClient, VaultClient};
 pub use types::{
@@ -198,12 +200,12 @@ pub const SECONDS_PER_LEDGER: u64 = 5;
 mod contract {
     use super::{
         contract, contractimpl, token, Address, BytesN, Cancelled, ChargeFailed, ChargeQuote,
-        ChargeResult, ChargeSimulation, Charged, CommittedRevenueChanged, ContractExecutable,
-        ContractHealth, ContractUpgraded, DataKey, DiscountAttached, Env, Error, EstimatedEnd,
-        ExtraChargeCapChanged, ExtraCharged, FeeChanged, LegacyMandate, Mandate, MandateCompleted,
-        MandateDeleted, MandateEnded, MandateStatus, MandateSummary, MandateTerms,
-        MandateTransferred, MandateUpdated, MarkedPastDue, MaxChargesChanged, PastDueExpired,
-        PauseChanged, Plan, PlanChargeTerms, PlanRegistryClient, PlanSnapshot,
+        ChargeResult, ChargeSimulation, ChargeUpcoming, Charged, CommittedRevenueChanged,
+        ContractExecutable, ContractHealth, ContractUpgraded, DataKey, DiscountAttached, Env,
+        Error, EstimatedEnd, ExtraChargeCapChanged, ExtraCharged, FeeChanged, LegacyMandate,
+        Mandate, MandateCompleted, MandateDeleted, MandateEnded, MandateStatus, MandateSummary,
+        MandateTerms, MandateTransferred, MandateUpdated, MarkedPastDue, MaxChargesChanged,
+        PastDueExpired, PauseChanged, Plan, PlanChargeTerms, PlanRegistryClient, PlanSnapshot,
         ProtocolPauseChanged, ReferralPaid, Refunded, SeatsChanged, String, Subscribed, TryFromVal,
         UpgradeRecord, Upgraded, UsageReported, Val, VaultClient, Vec, BPS_DENOMINATOR,
         CANCEL_REASON_NONE, INSTANCE_BUMP, INSTANCE_THRESHOLD, MAX_CANCEL_REASON, MAX_FEE_BPS,
@@ -1175,6 +1177,66 @@ mod contract {
             })
         }
 
+        /// Announce a mandate's next charge before it falls due (#437).
+        ///
+        /// A contract cannot wake itself up, so a keeper or indexer calls this
+        /// once the plan's pre-charge notice window has opened, that is at or
+        /// after `next_charge - pre_charge_notice_ledgers * SECONDS_PER_LEDGER`
+        /// and before `next_charge`. It emits [`ChargeUpcoming`] for the
+        /// backend to notify the subscriber and returns the due timestamp.
+        /// Each billing cycle is announced once: after a notice, further calls
+        /// fail until `charge` moves `next_charge` on.
+        ///
+        /// Permissionless, like `charge`: it moves no money and only reports
+        /// what anyone can read. A mandate that would not be charged at its
+        /// due time (cancelled, completed, paused past it, at a cap, or on a
+        /// plan whose charges are paused) is not announced.
+        ///
+        /// # Auth
+        /// None.
+        ///
+        /// # Events
+        /// Emits [`ChargeUpcoming`].
+        ///
+        /// # Errors
+        /// Returns [`Error::MandateNotFound`] if the mandate does not exist,
+        /// [`Error::MandateNotActive`] if it will not be active when the
+        /// charge falls due, [`Error::MaxChargesReached`] if it reached a cap,
+        /// [`Error::ChargeAlreadyDue`] if the charge is already due,
+        /// [`Error::PlanChargesPaused`] if the merchant paused charging,
+        /// [`Error::ChargeNoticeDisabled`] if the plan has no notice window,
+        /// [`Error::ChargeNoticeTooEarly`] if the window has not opened yet,
+        /// or [`Error::ChargeNoticeAlreadySent`] if this cycle was already
+        /// announced.
+        pub fn notify_upcoming_charge(env: Env, mandate_id: u64) -> Result<u64, Error> {
+            let (mandate, notice_ledgers) = Self::upcoming_charge_notice(&env, mandate_id)?;
+
+            let key = DataKey::ChargeNoticeSent(mandate_id);
+            let p = env.storage().persistent();
+            p.set(&key, &mandate.next_charge);
+            p.extend_ttl(&key, PERSIST_THRESHOLD, PERSIST_BUMP);
+
+            ChargeUpcoming {
+                mandate_id,
+                merchant: mandate.merchant.clone(),
+                subscriber: mandate.subscriber.clone(),
+                plan_id: mandate.plan_id,
+                token: mandate.token.clone(),
+                amount: Self::effective_charge_amount(&env, &mandate),
+                due_at: mandate.next_charge,
+                notice_ledgers,
+            }
+            .publish(&env);
+            Ok(mandate.next_charge)
+        }
+
+        /// Whether [`Subscription::notify_upcoming_charge`] would emit a
+        /// notice for `mandate_id` right now (#437). Reads only, so a keeper
+        /// can scan mandates without simulating each call.
+        pub fn can_notify_upcoming_charge(env: Env, mandate_id: u64) -> bool {
+            Self::upcoming_charge_notice(&env, mandate_id).is_ok()
+        }
+
         /// Record that a due charge fails, and notify the merchant the first
         /// time it does (#296).
         ///
@@ -1831,6 +1893,7 @@ mod contract {
             p.remove(&DataKey::Mandate(mandate_id));
             p.remove(&DataKey::MandateGracePeriod(mandate_id));
             p.remove(&DataKey::FirstFailedCharge(mandate_id));
+            p.remove(&DataKey::ChargeNoticeSent(mandate_id));
             Self::remove_pending_owner(&env, mandate_id);
             Self::write_tombstone(&env, mandate_id);
 
@@ -3418,6 +3481,58 @@ mod contract {
 
         fn has_mandate(env: &Env, id: u64) -> bool {
             env.storage().persistent().has(&DataKey::Mandate(id))
+        }
+
+        /// Every check `notify_upcoming_charge` makes, without writing (#437).
+        /// Returns the mandate (with its plan snapshot applied, as `charge`
+        /// sees it) and the plan's notice window in ledgers.
+        fn upcoming_charge_notice(env: &Env, mandate_id: u64) -> Result<(Mandate, u32), Error> {
+            let mut mandate = Self::read_mandate(env, mandate_id)?;
+            Self::apply_plan_snapshot(&mut mandate);
+
+            // Judge the mandate as it will be when the charge falls due: a
+            // pause scheduled to lift by then does not suppress the notice.
+            if !super::lifecycle::active_at(&mandate, mandate.next_charge) {
+                return Err(Error::MandateNotActive);
+            }
+            if mandate.max_charges != 0 && mandate.charges_made >= mandate.max_charges {
+                return Err(Error::MaxChargesReached);
+            }
+            if mandate.max_total != 0
+                && mandate.total_spent.saturating_add(mandate.amount) > mandate.max_total
+            {
+                return Err(Error::MaxChargesReached);
+            }
+            let now = env.ledger().timestamp();
+            if now >= mandate.next_charge {
+                return Err(Error::ChargeAlreadyDue);
+            }
+
+            let registry: Address = Self::cfg_address(env, DataKey::PlanRegistry)?;
+            let client = PlanRegistryClient::new(env, &registry);
+            // A registry that predates notices (#437) has none to give.
+            let notice_ledgers = match client.try_pre_charge_notice_ledgers(&mandate.plan_id) {
+                Ok(Ok(ledgers)) => ledgers,
+                _ => 0,
+            };
+            if notice_ledgers == 0 {
+                return Err(Error::ChargeNoticeDisabled);
+            }
+            let window_secs = u64::from(notice_ledgers).saturating_mul(SECONDS_PER_LEDGER);
+            if now < mandate.next_charge.saturating_sub(window_secs) {
+                return Err(Error::ChargeNoticeTooEarly);
+            }
+            if Self::plan_charges_paused(env, mandate.plan_id)? {
+                return Err(Error::PlanChargesPaused);
+            }
+            let sent: Option<u64> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::ChargeNoticeSent(mandate_id));
+            if sent == Some(mandate.next_charge) {
+                return Err(Error::ChargeNoticeAlreadySent);
+            }
+            Ok((mandate, notice_ledgers))
         }
 
         /// Effective charge amount for this mandate, applying metering (#35)

@@ -78,4 +78,7 @@ pub enum DataKey {
     /// Metered usage amount reported by the merchant for the current billing
     /// period of a mandate (#35). Absent means no usage has been reported yet.
     PendingUsage(u64),
+    /// The `next_charge` timestamp a `ChargeUpcoming` notice was last
+    /// emitted for (#437), so each billing cycle is announced at most once.
+    ChargeNoticeSent(u64),
 }

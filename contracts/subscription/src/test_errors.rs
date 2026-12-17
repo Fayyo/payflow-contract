@@ -67,6 +67,10 @@ fn every_error_code_is_in_the_subscription_range() {
         (Error::MinimumCommitmentNotMet, 58),
         (Error::InsufficientBalance, 59),
         (Error::TokenNotAccepted, 60),
+        (Error::ChargeNoticeDisabled, 61),
+        (Error::ChargeNoticeTooEarly, 62),
+        (Error::ChargeAlreadyDue, 63),
+        (Error::ChargeNoticeAlreadySent, 64),
     ];
 
     let mut seen = std::vec::Vec::new();

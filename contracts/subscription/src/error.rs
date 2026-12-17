@@ -170,6 +170,17 @@ pub enum Error {
     InsufficientBalance = 2059,
     /// The selected token is not accepted by the requested plan.
     TokenNotAccepted = 2060,
+    /// The mandate's plan has no pre-charge notice window configured, so
+    /// there is no `ChargeUpcoming` to emit (#437).
+    ChargeNoticeDisabled = 2061,
+    /// The charge is further away than the plan's pre-charge notice window
+    /// (#437); try again once the window opens.
+    ChargeNoticeTooEarly = 2062,
+    /// The charge is already due, so it is no longer upcoming (#437).
+    ChargeAlreadyDue = 2063,
+    /// A `ChargeUpcoming` notice was already emitted for this billing cycle
+    /// (#437).
+    ChargeNoticeAlreadySent = 2064,
 }
 
 impl From<Error> for ErrorCode {

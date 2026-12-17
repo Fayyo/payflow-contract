@@ -107,7 +107,7 @@ The Rust enums remain the source of truth: [plan-registry errors](../contracts/p
 | 2059 | `InsufficientBalance` | The unreserved vault balance cannot cover one period's charge for a new mandate. |
 | 2060 | `TokenNotAccepted` | The selected token is not on the plan's accepted-token list. |
 
-## Vault (3001–3030)
+## Vault (3001–3026)
 
 | Code | Variant | Returned when |
 | --- | --- | --- |
@@ -137,7 +137,5 @@ The Rust enums remain the source of truth: [plan-registry errors](../contracts/p
 | 3024 | `EmptyReserveBatch` | A bulk reserve update contains no entries. |
 | 3025 | `ReserveBatchTooLarge` | A bulk reserve update exceeds the configured maximum. |
 | 3026 | `DuplicateReserve` | A bulk reserve update contains a mandate more than once. |
-| 3029 | `NotAdmin` | The `admin` passed to an admin entry point (`set_large_withdrawal_threshold`) is not the configured admin. |
-| 3030 | `CosignerNotSet` | `remove_withdrawal_cosigner` was called for a subscriber with no co-signer (#433). |
 
 When adding a new error, append it to the relevant enum and update this catalog in the same change. Clients should match on the numeric code and handle unknown future codes gracefully.

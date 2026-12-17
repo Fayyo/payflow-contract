@@ -21,9 +21,13 @@
 //! | `set_token_allowed` | 1 (Admin) | 0 | 0 | 1 (TokenAllowed) | Admin only, extends persistent TTL |
 //! | `set_deposit_cap` | 1 (Admin) | 0 | 0 | 1 (DepositCap) | Admin only, extends persistent TTL |
 //! | `deposit` | 0 | 0 | 2 (Balance, DepositCap) | 1 (Balance) | Extends persistent TTL; token transfer |
-//! | `deposit_for` | 0 | 0 | 2 (Balance, DepositCap) | 1 (Balance) | Extends persistent TTL; token transfer |
-//! | `withdraw` | 0 | 0 | 1 (Balance) | 1 (Balance) | Extends persistent TTL; token transfer |
-//! | `withdraw_to` | 0 | 0 | 1 (Balance) | 1 (Balance) | Extends persistent TTL; token transfer |
+//! | `deposit_for` | 0 | 0 | 3 (Operator, Balance, DepositCap) | 1 (Balance) | Designated operator only (#431); extends persistent TTL; token transfer |
+//! | `set_operator` | 0 | 0 | 0 | 1 (Operator) | Subscriber auth (#431) |
+//! | `operator` | 0 | 0 | 1 (Operator) | 0 | |
+//! | `withdraw` | 1 (MinBalance) | 0 | 1 (Balance) | 1 (Balance) | Extends persistent TTL; token transfer |
+//! | `withdraw_to` | 1 (MinBalance) | 0 | 1 (Balance) | 1 (Balance) | Extends persistent TTL; token transfer |
+//! | `set_min_balance` | 1 (Admin) | 1 (MinBalance) | 0 | 0 | Admin only (#432), extends instance TTL |
+//! | `min_balance` | 1 (MinBalance) | 0 | 0 | 0 | |
 //! | `withdraw_all` | 0 | 0 | 1 (Balance) | 1 (Balance) | Extends persistent TTL; token transfer |
 //! | `set_withdrawal_cosigner` | 0 | 0 | 1 (WithdrawalCosigner) | 1 (WithdrawalCosigner) | Subscriber auth, plus the current co-signer's when replacing one (#433) |
 //! | `remove_withdrawal_cosigner` | 0 | 0 | 1 (WithdrawalCosigner) | 1 (removes WithdrawalCosigner) | Subscriber and co-signer auth (#433) |
@@ -75,8 +79,8 @@ mod test_events;
 
 pub use error::Error;
 pub use events::{
-    ContractUpgraded, Debit, Deposit, DepositCapSet, DepositFor, EmergencyWithdraw,
-    LargeWithdrawalThresholdSet, ReserveSet, Withdraw, WithdrawTo, WithdrawalCosignerSet,
+    ContractUpgraded, Debit, DelegatedDeposit, Deposit, DepositCapSet, EmergencyWithdraw,
+    MinBalanceSet, OperatorSet, ReserveSet, Withdraw, WithdrawTo,
 };
 pub use payflow_shared::ContractHealth;
 pub use types::{DataKey, OperationWindow, ReserveUpdate, SpendLimit, SpendWindow, UpgradeRecord};
@@ -130,13 +134,12 @@ pub const MAX_RESERVE_UPDATES: u32 = 50;
 mod contract {
     use super::{
         contract, contractimpl, token, Address, BytesN, ContractExecutable, ContractHealth,
-        ContractUpgraded, DataKey, Debit, Deposit, DepositCapSet, DepositFor, EmergencyWithdraw,
-        Env, Error, LargeWithdrawalThresholdSet, OperationWindow, ReserveSet, ReserveUpdate,
-        SpendLimit, SpendWindow, String, UpgradeRecord, Vec, Withdraw, WithdrawTo,
-        WithdrawalCosignerSet, BPS_DENOMINATOR, DEFAULT_RESERVE_CAP_BPS, INSTANCE_BUMP,
-        INSTANCE_THRESHOLD, MAX_BALANCES_PER_CALL, MAX_RESERVE_UPDATES,
-        MAX_VAULT_OPERATIONS_PER_WINDOW, PERSIST_BUMP, PERSIST_THRESHOLD,
-        VAULT_OPERATION_WINDOW_SECS, ZERO_ACCOUNT, ZERO_CONTRACT,
+        ContractUpgraded, DataKey, Debit, DelegatedDeposit, Deposit, DepositCapSet,
+        EmergencyWithdraw, Env, Error, MinBalanceSet, OperationWindow, OperatorSet, ReserveSet,
+        ReserveUpdate, SpendLimit, SpendWindow, String, UpgradeRecord, Vec, Withdraw, WithdrawTo,
+        BPS_DENOMINATOR, DEFAULT_RESERVE_CAP_BPS, INSTANCE_BUMP, INSTANCE_THRESHOLD,
+        MAX_BALANCES_PER_CALL, MAX_RESERVE_UPDATES, MAX_VAULT_OPERATIONS_PER_WINDOW, PERSIST_BUMP,
+        PERSIST_THRESHOLD, VAULT_OPERATION_WINDOW_SECS, ZERO_ACCOUNT, ZERO_CONTRACT,
     };
     use payflow_common::load_instance_or_err;
 
@@ -382,22 +385,104 @@ mod contract {
             Ok(())
         }
 
-        /// Credit `user`'s balance with tokens paid by a different account
-        /// `from` — third-party funding (merged from #136). `from` authorizes
-        /// and pays; `user` receives the spendable balance.
+        /// Designate the account allowed to deposit into `subscriber`'s vault
+        /// balance on their behalf with `deposit_for` (#431), for example a
+        /// custody wallet that tops the subscriber up. Each subscriber has at
+        /// most one operator; a new designation replaces the old one and
+        /// `None` removes it.
+        ///
+        /// An operator can only add funds. It cannot withdraw, reserve or
+        /// change limits, so designating one never puts the balance at risk.
+        ///
+        /// # Auth
+        /// Requires authorization from `subscriber`.
+        ///
+        /// # Events
+        /// Emits [`OperatorSet`].
+        ///
+        /// # Errors
+        /// Returns [`Error::InvalidAddress`] if `operator` is the subscriber
+        /// itself or this vault contract.
+        pub fn set_operator(
+            env: Env,
+            subscriber: Address,
+            operator: Option<Address>,
+        ) -> Result<(), Error> {
+            subscriber.require_auth();
+
+            let key = DataKey::Operator(subscriber.clone());
+            let p = env.storage().persistent();
+            match &operator {
+                Some(op) => {
+                    // Depositing for yourself is `deposit`, and the vault can
+                    // never authorize a transfer out of its own custody.
+                    if op == &subscriber || op == &env.current_contract_address() {
+                        return Err(Error::InvalidAddress);
+                    }
+                    p.set(&key, op);
+                    p.extend_ttl(&key, PERSIST_THRESHOLD, PERSIST_BUMP);
+                }
+                None => p.remove(&key),
+            }
+
+            OperatorSet {
+                subscriber,
+                operator,
+            }
+            .publish(&env);
+            Ok(())
+        }
+
+        /// The operator `subscriber` designated for `deposit_for`, if any.
+        pub fn operator(env: Env, subscriber: Address) -> Option<Address> {
+            env.storage()
+                .persistent()
+                .get(&DataKey::Operator(subscriber))
+        }
+
+        /// Deposit `amount` of `token` from `operator`'s wallet into
+        /// `subscriber`'s vault balance (#431). Only the operator the
+        /// subscriber designated with [`Vault::set_operator`] may call this:
+        /// the operator is a per-subscriber setting, not a global role.
         ///
         /// Applies the same allowlist, deposit-cap and per-window operation
-        /// checks as `deposit`, so funding on someone's behalf cannot bypass
-        /// them. (#136 predated those features; enforcing them here keeps
-        /// third-party funding consistent with a direct deposit.)
+        /// checks as `deposit`, all judged against the subscriber, so funding
+        /// on someone's behalf cannot bypass them. Restricting the payer to
+        /// the designated operator also stops a stranger from spending a
+        /// subscriber's deposit/withdraw operation budget (#314) with dust
+        /// deposits.
+        ///
+        /// # Auth
+        /// Requires authorization from `operator`. The subscriber does not
+        /// sign; they consented when they designated the operator.
+        ///
+        /// # Events
+        /// Emits [`DelegatedDeposit`].
+        ///
+        /// # Errors
+        /// Returns [`Error::NotOperator`] if `operator` is not `subscriber`'s
+        /// designated operator, [`Error::InvalidAmount`] if `amount <= 0`,
+        /// [`Error::TokenNotAllowed`] if the allowlist is enabled and `token`
+        /// is not allowed, [`Error::DepositCapExceeded`] if the deposit would
+        /// exceed the subscriber's cap, [`Error::AmountOverflow`] if the
+        /// balance would overflow, or [`Error::RateLimitExceeded`] if the
+        /// (subscriber, token) pair has used its operation budget for this
+        /// window (#314).
         pub fn deposit_for(
             env: Env,
-            from: Address,
-            user: Address,
+            operator: Address,
+            subscriber: Address,
             token: Address,
             amount: i128,
         ) -> Result<(), Error> {
-            from.require_auth();
+            operator.require_auth();
+            let designated: Option<Address> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Operator(subscriber.clone()));
+            if designated.as_ref() != Some(&operator) {
+                return Err(Error::NotOperator);
+            }
             if amount <= 0 {
                 return Err(Error::InvalidAmount);
             }
@@ -406,29 +491,79 @@ mod contract {
                 return Err(Error::TokenNotAllowed);
             }
 
-            let new_balance = Self::read_balance(&env, &user, &token)
+            let new_balance = Self::read_balance(&env, &subscriber, &token)
                 .checked_add(amount)
                 .ok_or(Error::AmountOverflow)?;
-            let cap = Self::read_deposit_cap(&env, &user, &token);
+            let cap = Self::read_deposit_cap(&env, &subscriber, &token);
             if cap > 0 && new_balance > cap {
                 return Err(Error::DepositCapExceeded);
             }
 
-            Self::record_operation(&env, &user, &token)?;
+            Self::record_operation(&env, &subscriber, &token)?;
 
-            Self::transfer_in(&env, &token, &from, amount)?;
+            Self::transfer_in(&env, &token, &operator, amount)?;
 
-            Self::write_balance(&env, &user, &token, new_balance);
+            Self::write_balance(&env, &subscriber, &token, new_balance);
 
-            DepositFor {
-                from,
-                user,
+            DelegatedDeposit {
+                operator,
+                subscriber,
                 token,
                 amount,
                 balance: new_balance,
             }
             .publish(&env);
             Ok(())
+        }
+
+        /// Set the minimum balance a subscriber must keep, per token, after a
+        /// `withdraw` or `withdraw_to` (#432), in the token's smallest unit.
+        /// The point is to leave at least one billing cycle covered. 0, the
+        /// default, disables the check (the historical behaviour).
+        ///
+        /// The minimum only blocks partial withdrawals. `withdraw_all` stays
+        /// the subscriber's guaranteed full exit, so the vault still never
+        /// locks funds; debits by the subscription contract are not affected
+        /// either.
+        ///
+        /// # Auth
+        /// Requires authorization from `admin`, which must be the configured
+        /// admin.
+        ///
+        /// # Events
+        /// Emits [`MinBalanceSet`].
+        ///
+        /// # Errors
+        /// Returns [`Error::NotInitialized`] if no admin is configured,
+        /// [`Error::NotAdmin`] if `admin` is not the configured admin, or
+        /// [`Error::InvalidAmount`] if `min < 0`.
+        pub fn set_min_balance(env: Env, admin: Address, min: i128) -> Result<(), Error> {
+            let configured: Address =
+                load_instance_or_err(&env, &DataKey::Admin, Error::NotInitialized)?;
+            admin.require_auth();
+            if admin != configured {
+                return Err(Error::NotAdmin);
+            }
+            if min < 0 {
+                return Err(Error::InvalidAmount);
+            }
+
+            let i = env.storage().instance();
+            if min == 0 {
+                i.remove(&DataKey::MinBalance);
+            } else {
+                i.set(&DataKey::MinBalance, &min);
+            }
+            i.extend_ttl(INSTANCE_THRESHOLD, INSTANCE_BUMP);
+
+            MinBalanceSet { admin, min }.publish(&env);
+            Ok(())
+        }
+
+        /// The minimum balance a `withdraw` or `withdraw_to` must leave
+        /// behind (#432). 0 means no minimum.
+        pub fn min_balance(env: Env) -> i128 {
+            Self::read_min_balance(&env)
         }
 
         /// Return uncommitted funds to the subscriber. Always available: the vault
@@ -450,7 +585,9 @@ mod contract {
         /// # Errors
         /// Returns [`Error::InvalidAmount`] if `amount <= 0`,
         /// [`Error::InsufficientBalance`] if `amount` exceeds the user's
-        /// unreserved balance, [`Error::ZeroAddress`] if `user` is the zero
+        /// unreserved balance, [`Error::BelowMinBalance`] if the withdrawal
+        /// would leave less than [`Vault::min_balance`] (#432),
+        /// [`Error::ZeroAddress`] if `user` is the zero
         /// address (#236), or [`Error::RateLimitExceeded`] if the
         /// (user, token) pair has used its deposit/withdraw budget for this
         /// window (#314).
@@ -500,7 +637,9 @@ mod contract {
         /// # Errors
         /// Returns [`Error::InvalidAmount`] if `amount <= 0`,
         /// [`Error::InsufficientBalance`] if `amount` exceeds the user's
-        /// unreserved balance, [`Error::ZeroAddress`] if `to` is the zero
+        /// unreserved balance, [`Error::BelowMinBalance`] if the withdrawal
+        /// would leave less than [`Vault::min_balance`] (#432),
+        /// [`Error::ZeroAddress`] if `to` is the zero
         /// address (#236), or [`Error::RateLimitExceeded`] if the
         /// (user, token) pair has used its deposit/withdraw budget for this
         /// window (#314).
@@ -540,6 +679,10 @@ mod contract {
         /// "Entire" means everything not reserved for a mandate (#295): a
         /// reserve stays behind until the subscriber releases it with
         /// `set_reserve(.., 0)`, after which this takes the rest.
+        ///
+        /// The admin's minimum balance (#432) does not apply here: it guards
+        /// partial withdrawals against leaving a cycle unfunded, while this is
+        /// the deliberate full exit the vault always guarantees.
         ///
         /// # Auth
         /// Requires authorization from `user`. When the amount taken is above
@@ -1708,10 +1851,15 @@ mod contract {
             if balance - reserved < amount {
                 return Err(Error::InsufficientBalance);
             }
+            let new_balance = balance - amount;
+            // The minimum is checked before the operation is counted, so a
+            // rejected withdrawal costs nothing (#432).
+            if new_balance < Self::read_min_balance(env) {
+                return Err(Error::BelowMinBalance);
+            }
 
             Self::record_operation(env, user, token)?;
 
-            let new_balance = balance - amount;
             Self::write_balance(env, user, token, new_balance);
             Ok(new_balance)
         }
@@ -1800,6 +1948,14 @@ mod contract {
                 p.set(&key, &amount);
                 p.extend_ttl(&key, PERSIST_THRESHOLD, PERSIST_BUMP);
             }
+        }
+
+        /// The admin-configured minimum balance (#432); 0 when unset.
+        fn read_min_balance(env: &Env) -> i128 {
+            env.storage()
+                .instance()
+                .get(&DataKey::MinBalance)
+                .unwrap_or(0)
         }
 
         fn read_reserve_cap_bps(env: &Env) -> u32 {

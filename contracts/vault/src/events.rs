@@ -18,20 +18,50 @@ pub struct Deposit {
     pub balance: i128,
 }
 
-/// Emitted when one account pays into another account's vault balance, for
-/// example an employer funding an employee's subscriptions. `from` is the
-/// payer: the account whose tokens moved and whose authorization was required.
+/// Emitted when a subscriber's designated operator (for example a custody
+/// wallet) deposits into the subscriber's vault balance on their behalf
+/// (#431). `operator` is the account whose tokens moved and whose
+/// authorization was required; `subscriber` owns the credited balance.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DepositFor {
+pub struct DelegatedDeposit {
+    /// Designated operator that paid for the deposit.
     #[topic]
-    pub from: Address,
+    pub operator: Address,
+    /// Subscriber whose balance was credited.
     #[topic]
-    pub user: Address,
+    pub subscriber: Address,
+    /// Token contract address of the deposited asset.
     #[topic]
     pub token: Address,
+    /// Amount of tokens deposited.
     pub amount: i128,
+    /// Updated balance of the subscriber for this token.
     pub balance: i128,
+}
+
+/// Emitted when a subscriber designates, replaces or removes the operator
+/// allowed to `deposit_for` them (#431).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorSet {
+    /// Subscriber whose operator changed.
+    #[topic]
+    pub subscriber: Address,
+    /// New operator, or `None` when the subscriber removed it.
+    pub operator: Option<Address>,
+}
+
+/// Emitted when the admin changes the minimum balance a `withdraw` or
+/// `withdraw_to` must leave behind (#432).
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MinBalanceSet {
+    /// Admin that changed the setting.
+    #[topic]
+    pub admin: Address,
+    /// New minimum, in the token's smallest unit. 0 disables it.
+    pub min: i128,
 }
 
 /// Emitted when a subscriber pulls funds back out.
